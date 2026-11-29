@@ -17,6 +17,7 @@ class ProjectPlanValidationTests(unittest.TestCase):
                 {
                     "title": "Create the foundation",
                     "description": "Set up the base project structure.",
+                    "suggestedRole": "Software developer",
                     "priority": "high",
                     "estimate": 3,
                     "milestoneIndex": 0,
@@ -26,6 +27,7 @@ class ProjectPlanValidationTests(unittest.TestCase):
                 {
                     "title": "Verify the foundation",
                     "description": "Run the initial validation.",
+                    "suggestedRole": "QA engineer",
                     "priority": "medium",
                     "estimate": 1,
                     "milestoneIndex": 0,
@@ -261,6 +263,30 @@ class ProjectPlanValidationTests(unittest.TestCase):
         self.assertEqual(captured["model"], main.PLAN_MODEL)
         self.assertFalse(captured["think"])
 
+    def test_chat_requests_json_format_for_structured_recommendations(self):
+        original_chat = main.chat
+        captured = {}
+
+        def fake_chat(**kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                message=SimpleNamespace(content='{"recommendations":[]}')
+            )
+
+        main.chat = fake_chat
+        try:
+            response = main.chat_with_agent(
+                main.ChatRequest(
+                    message="Return recommendations as JSON.",
+                    response_format="json",
+                )
+            )
+        finally:
+            main.chat = original_chat
+
+        self.assertEqual(captured["format"], "json")
+        self.assertEqual(response["reply"], '{"recommendations":[]}')
+
     def test_chat_ignores_invalid_tool_call_arguments(self):
         original_chat = main.chat
         invalid_call = SimpleNamespace(
@@ -317,6 +343,52 @@ class OllamaProjectPlanIntegrationTests(unittest.TestCase):
     "Set DEVHUB_OLLAMA_INTEGRATION=1 to run live Qwen3 inference.",
 )
 class OllamaMentorToolSelectionIntegrationTests(unittest.TestCase):
+    def test_qwen3_returns_json_for_live_repository_recommendations(self):
+        repositories = [
+            {
+                "fullName": "vercel/next.js",
+                "description": "The React framework for the web.",
+                "language": "JavaScript",
+                "stars": 100000,
+                "topics": ["react", "framework"],
+                "openIssues": 1000,
+            },
+            {
+                "fullName": "prisma/prisma",
+                "description": "Next-generation Node.js and TypeScript ORM.",
+                "language": "TypeScript",
+                "stars": 39000,
+                "topics": ["orm", "database"],
+                "openIssues": 500,
+            },
+        ]
+        response = main.chat_with_agent(
+            main.ChatRequest(
+                message=(
+                    "Recommend one repository for a developer who wants to learn TypeScript "
+                    "and data access. Return only this JSON shape: "
+                    "{\"recommendations\":[{\"fullName\":\"exact candidate fullName\","
+                    "\"reason\":\"short reason\"}]}. The recommendations array must contain "
+                    "objects, never strings. Use only exact fullName values from candidates."
+                ),
+                context=json.dumps({"repositories": repositories}),
+                response_format="json",
+            )
+        )
+        result = json.loads(response["reply"])
+        self.assertIsInstance(result.get("recommendations"), list)
+        self.assertGreaterEqual(len(result["recommendations"]), 1)
+        self.assertTrue(
+            all(
+                item.get("fullName") in {repo["fullName"] for repo in repositories}
+                and isinstance(item.get("reason"), str)
+                and item["reason"].strip()
+                for item in result["recommendations"]
+            ),
+            f"Qwen3 returned an unverified repository recommendation: {result}",
+        )
+        print(f"LIVE_QWEN3 repository recommendations={result['recommendations']}")
+
     def test_qwen3_selects_the_authorized_project_catalog_tool(self):
         response = main.chat_with_agent(
             main.ChatRequest(

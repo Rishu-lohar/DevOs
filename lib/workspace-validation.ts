@@ -12,6 +12,7 @@ const dateSchema = z
 export const planTaskSchema = z.object({
   title: z.string().trim().min(1).max(200),
   description: z.string().trim().min(1).max(4000),
+  suggestedRole: z.string().trim().min(1).max(80).optional(),
   priority: prioritySchema,
   estimate: z.number().int().min(1).max(160),
   milestoneIndex: z.number().int().min(0).nullable(),

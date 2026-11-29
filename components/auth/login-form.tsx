@@ -7,6 +7,7 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { ArrowRight } from "lucide-react";
 import { loginSchema, type LoginValues } from "@/lib/validations";
+import { getPostAuthDestination } from "@/lib/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { Button } from "@/components/ui/button";
 import { FieldError, Input, Label } from "@/components/ui/input";
@@ -17,8 +18,15 @@ import {
   OAuthButtons,
 } from "@/components/auth/auth-parts";
 
-export function LoginForm({ hasAuthError }: { hasAuthError: boolean }) {
+export function LoginForm({
+  hasAuthError,
+  next,
+}: {
+  hasAuthError: boolean;
+  next?: string;
+}) {
   const router = useRouter();
+  const destination = getPostAuthDestination(next);
   const [authError, setAuthError] = React.useState<string | null>(
     hasAuthError ? "We could not complete sign-in. Please try again." : null,
   );
@@ -49,7 +57,7 @@ export function LoginForm({ hasAuthError }: { hasAuthError: boolean }) {
         return;
       }
 
-      router.replace("/dashboard");
+      router.replace(destination);
       router.refresh();
     } catch {
       setAuthError("Unable to sign in right now. Please try again.");
@@ -60,7 +68,7 @@ export function LoginForm({ hasAuthError }: { hasAuthError: boolean }) {
     <div data-testid="login-page">
       <AuthHeading title="Welcome back" subtitle="Log in to your DevHub workspace." />
 
-      <OAuthButtons />
+      <OAuthButtons next={destination} />
       <div className="my-5">
         <AuthDivider label="or" />
       </div>
@@ -134,7 +142,7 @@ export function LoginForm({ hasAuthError }: { hasAuthError: boolean }) {
       <p className="mt-6 text-center text-[12px] text-text-muted">
         Don&apos;t have an account?{" "}
         <Link
-          href="/signup"
+          href={destination === "/dashboard" ? "/signup" : `/signup?next=${encodeURIComponent(destination)}`}
           data-testid="login-signup-link"
           className="font-medium text-accent hover:underline"
         >

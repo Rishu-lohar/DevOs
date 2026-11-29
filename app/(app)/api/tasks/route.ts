@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { getAuthenticatedPrismaUser } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { createTaskSchema, taskRelations } from "@/lib/task-validation";
-import { getProjectAccess } from "@/lib/project-access";
+import { canEditProject, getProjectAccess } from "@/lib/project-access";
 
 export async function GET() {
   const currentUser = await getAuthenticatedPrismaUser();
@@ -47,8 +47,8 @@ export async function POST(request: Request) {
   try {
     const access = await getProjectAccess(result.data.projectId, currentUser.id);
     if (!access) return NextResponse.json({ error: "Project not found" }, { status: 404 });
-    if (!access.role) {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    if (!canEditProject(access.role)) {
+      return NextResponse.json({ error: "Member role or higher is required to create tasks" }, { status: 403 });
     }
 
     const status = result.data.status ?? "TODO";

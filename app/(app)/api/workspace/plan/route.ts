@@ -19,6 +19,36 @@ function terms(value: string) {
   );
 }
 
+function inferSuggestedRole(title: string, description: string) {
+  const titleTerms = terms(title);
+  const taskTerms = terms(`${title} ${description}`);
+  if (["security", "auth", "authorization", "permission"].some((term) => titleTerms.has(term))) {
+    return "Security engineer";
+  }
+  if (["test", "testing", "verify", "validation", "quality", "qa"].some((term) => titleTerms.has(term))) {
+    return "QA engineer";
+  }
+  if (["database", "data", "api", "backend", "server"].some((term) => titleTerms.has(term))) {
+    return "Backend developer";
+  }
+  if (["interface", "frontend", "ui", "design", "accessibility"].some((term) => titleTerms.has(term))) {
+    return "Frontend developer";
+  }
+  if (["security", "auth", "authorization", "permission"].some((term) => taskTerms.has(term))) {
+    return "Security engineer";
+  }
+  if (["test", "testing", "verify", "validation", "quality"].some((term) => taskTerms.has(term))) {
+    return "QA engineer";
+  }
+  if (["database", "data", "api", "backend", "server"].some((term) => taskTerms.has(term))) {
+    return "Backend developer";
+  }
+  if (["interface", "frontend", "ui", "design", "accessibility"].some((term) => taskTerms.has(term))) {
+    return "Frontend developer";
+  }
+  return "Software developer";
+}
+
 export async function POST(request: Request) {
   const currentUser = await getAuthenticatedPrismaUser();
   if (!currentUser) {
@@ -44,7 +74,7 @@ export async function POST(request: Request) {
   }
   if (mode === "manager" && (!access || !canManageProject(access.role))) {
     return NextResponse.json(
-      { error: "Manager planning requires an owned project or Manager membership" },
+      { error: "Team planning requires an Owner or Admin project role" },
       { status: 403 },
     );
   }
@@ -61,7 +91,7 @@ export async function POST(request: Request) {
         : Promise.resolve([]),
       mode === "manager" && access
         ? db.projectMember.findMany({
-            where: { projectId: access.project.id, role: "DEVELOPER" },
+            where: { projectId: access.project.id, role: "MEMBER" },
             select: {
               user: {
                 select: { id: true, name: true, jobTitle: true, skills: true },
@@ -97,7 +127,24 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Local AI returned an invalid plan" }, { status: 502 });
     }
 
-    const referenceError = validatePlanReferences(parsedPlan.data);
+    const roleSuggestionFallbackCount = parsedPlan.data.tasks.filter(
+      (task) => !task.suggestedRole,
+    ).length;
+    const plan = {
+      ...parsedPlan.data,
+      tasks: parsedPlan.data.tasks.map((task) => ({
+        ...task,
+        suggestedRole:
+          task.suggestedRole ?? inferSuggestedRole(task.title, task.description),
+      })),
+    };
+    if (roleSuggestionFallbackCount > 0) {
+      console.warn("Planning backend omitted suggested task roles; inferred roles were supplied", {
+        count: roleSuggestionFallbackCount,
+      });
+    }
+
+    const referenceError = validatePlanReferences(plan);
     if (referenceError) {
       console.error("Planning backend returned invalid references:", referenceError);
       return NextResponse.json({ error: "Local AI returned invalid task references" }, { status: 502 });
@@ -133,11 +180,11 @@ export async function POST(request: Request) {
         ...[...workload.values()].map((item) => item.estimateHours),
       );
 
-      for (const [index, task] of parsedPlan.data.tasks.entries()) {
+      for (const [index, task] of plan.tasks.entries()) {
         if (team.length === 0) {
           assignments.push({
             assigneeId: null,
-            explanation: "No project members with the Developer role are available for assignment.",
+            explanation: "No project Members are available for assignment.",
           });
           continue;
         }
@@ -197,7 +244,7 @@ export async function POST(request: Request) {
       }
     } else {
       assignments.push(
-        ...parsedPlan.data.tasks.map(() => ({
+        ...plan.tasks.map(() => ({
           assigneeId: null,
           explanation: "No assignment is made in Individual Developer mode.",
         })),
@@ -207,9 +254,13 @@ export async function POST(request: Request) {
     return NextResponse.json({
       projectId: access?.project.id ?? null,
       mode,
-      plan: parsedPlan.data,
+      plan,
       assignments,
       members: team.map(({ user }) => user),
+      warnings:
+        roleSuggestionFallbackCount > 0
+          ? ["Suggested roles were inferred because the local AI backend did not include them; review before approval."]
+          : [],
       allocationNote:
         mode === "manager" && team.some(({ user }) => user.skills.length === 0)
           ? "Some developer profiles have no recorded skills; workload is used where skill data is missing."

@@ -4,6 +4,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthenticatedPrismaUser } from "@/lib/auth";
+import { db } from "@/lib/db";
 import { createDevHubMcpServer } from "@/lib/mcp/tools";
 
 export const runtime = "nodejs";
@@ -17,6 +18,9 @@ const MAX_REQUEST_DURATION_MS = 180_000;
 
 const requestSchema = z.object({
   message: z.string().trim().min(1).max(4_000),
+  conversationId: z.string().trim().min(1).max(128).optional(),
+  regenerateMessageId: z.string().trim().min(1).max(128).optional(),
+  editMessageId: z.string().trim().min(1).max(128).optional(),
   history: z
     .array(
       z.object({
@@ -77,6 +81,10 @@ function formatToolResult(content: unknown) {
 }
 
 function parseProjectIds(result: string) {
+  return parseAccessibleProjects(result).map((project) => project.id);
+}
+
+function parseAccessibleProjects(result: string) {
   try {
     const parsed: unknown = JSON.parse(result);
     if (
@@ -92,7 +100,9 @@ function parseProjectIds(result: string) {
       typeof project === "object" &&
       "id" in project &&
       typeof project.id === "string"
-        ? [project.id]
+        && "name" in project &&
+        typeof project.name === "string"
+        ? [{ id: project.id, name: project.name }]
         : [],
     );
   } catch {
@@ -209,20 +219,90 @@ function formatProjectProgressAnswer(entries: EvidenceEntry[]) {
   return `Current project progress from the authorized project database:\n\n${lines.join("\n")}${truncated}`;
 }
 
+function formatProjectTasksAnswer(entries: EvidenceEntry[]) {
+  const projectCatalog = entries.find(
+    (entry) =>
+      entry.tool === "database_list_accessible_projects" &&
+      !entry.isError,
+  );
+  const projects = projectCatalog
+    ? parseAccessibleProjects(projectCatalog.result)
+    : [];
+  const projectNames = new Map(projects.map((project) => [project.id, project.name]));
+  const taskEntries = entries.filter(
+    (entry) => entry.tool === "database_list_project_tasks",
+  );
+  const successfulReads = taskEntries.filter((entry) => !entry.isError);
+  if (!successfulReads.length) return null;
+
+  const lines = successfulReads.flatMap((entry) => {
+    const tasks = parseJsonResult(entry.result);
+    if (!Array.isArray(tasks)) return [];
+    if (tasks.length === 0) {
+      return [`**${escapeMarkdown(projectNames.get(entry.projectId ?? "") ?? "Project")}:** no tasks recorded.`];
+    }
+
+    return [
+      `**${escapeMarkdown(projectNames.get(entry.projectId ?? "") ?? "Project")}:**`,
+      ...tasks.flatMap((task) => {
+        if (
+          !task ||
+          typeof task !== "object" ||
+          !("title" in task) ||
+          typeof task.title !== "string"
+        ) {
+          return [];
+        }
+        const status =
+          "status" in task && typeof task.status === "string"
+            ? task.status
+            : "unknown";
+        return [`- **${escapeMarkdown(task.title)}** — ${escapeMarkdown(status)}.`];
+      }),
+    ];
+  });
+  if (!lines.length) return null;
+  return `Current task data from the authorized project database:\n\n${lines.join("\n")}`;
+}
+
 function hasProjectDataIntent(message: string) {
   return (
-    /\b(tasks?|milestones?|progress|status|pending|blocked|deadlines?|codebase|code|files?|structure|repository|github|commits?|branches|pull requests?|prs?)\b/i.test(
+    /\bprojects?\b/i.test(message) ||
+    /\b(tasks?|milestones?|progress|status|pending|blocked|deadlines?|codebase|code|structure)\b/i.test(
       message,
     ) ||
+    (!hasGitHubDataIntent(message) && /\bfiles?\b/i.test(message)) ||
     /\b(?:my|this|that)\s+projects?\b|\bproject\s+(?:details|overview|activity)\b/i.test(
       message,
     )
   );
 }
 
+function hasGitHubDataIntent(message: string) {
+  return /\b(github|repository|repositories|repos?|commits?|branches|pull requests?|prs?|readme|issues?|file)\b|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/i.test(message);
+}
+
+function isRepositoryCountQuestion(message: string) {
+  return /\b(how many|count|number of|total)\b/i.test(message) && /\b(repositories|repos)\b/i.test(message);
+}
+
+function formatRepositoryCountAnswer(message: string, entries: EvidenceEntry[]) {
+  if (!isRepositoryCountQuestion(message)) return null;
+  const entry = entries.find((item) => item.tool === "github_list_repositories" && !item.isError);
+  const count = entry?.result.match(/"repositoryCount"\s*:\s*(\d+)/)?.[1];
+  return count ? "The connected GitHub account can access " + count + " repositories." : null;
+}
+
 function getRelevantToolNames(message: string) {
   const relevant = new Set<string>();
 
+  if (
+    /\bprojects?\b/i.test(message) &&
+    !isProjectCatalogQuestion(message) &&
+    !/\b(tasks?|milestones?|members?|files?|code|repository|github)\b/i.test(message)
+  ) {
+    relevant.add("database_get_project");
+  }
   if (/\b(tasks?|progress|completion|pending|blocked|deadline|due dates?)\b/i.test(message)) {
     relevant.add("database_list_project_tasks");
   }
@@ -238,11 +318,28 @@ function getRelevantToolNames(message: string) {
       relevant.add("filesystem_read_project_file");
     }
   }
-  if (/\b(github|repository|repositories|commits?|branches|pull requests?|prs?)\b/i.test(message)) {
+  if (/\b(github|repository|repositories|repos?|commits?|branches|pull requests?|prs?|readme|issues?|file)\b|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/i.test(message)) {
     relevant.add("github_list_repositories");
-    if (/\b(commits?|branches|pull requests?|prs?|activity)\b/i.test(message)) {
+    if (/\b(commits?|branches|pull requests?|prs?|activity|issues?)\b/i.test(message)) {
       relevant.add("github_get_repository");
     }
+    if (/\breadme\b/i.test(message)) relevant.add("github_read_readme");
+    if (/\b(file|contents?|source code)\b/i.test(message) && !/\breadme\b/i.test(message)) {
+      relevant.add("github_read_file");
+    }
+  }
+
+  if (/\b(forecast|deadline|on.?time|p50|p80|p90|when will|finish|eta|schedule|delivery)\b/i.test(message)) {
+    relevant.add("get_delivery_forecast");
+  }
+  if (/\b(what should i work on|next best task|next task|work on today|priorit|what next)\b/i.test(message)) {
+    relevant.add("get_next_best_task");
+  }
+  if (/\b(readiness|ready to publish|before publishing|publish|release|ship)\b/i.test(message)) {
+    relevant.add("get_project_readiness");
+  }
+  if (/\b(risks?|delay|delayed|bottleneck|critical path|drift|blocker)\b/i.test(message)) {
+    relevant.add("get_project_risks");
   }
 
   return relevant;
@@ -257,6 +354,7 @@ function isProjectCatalogQuestion(message: string) {
 function sourceName(tool: string) {
   if (tool.startsWith("github_")) return "GitHub";
   if (tool.startsWith("filesystem_")) return "Filesystem";
+  if (tool.startsWith("get_")) return "Intelligence Engine";
   if (tool === "tool_execution") return "Read-only tool execution";
   return "Project database";
 }
@@ -320,6 +418,9 @@ export async function POST(request: Request) {
   if (!user) {
     return NextResponse.json({ error: "Authentication required" }, { status: 401 });
   }
+  if (!user.supabaseId) {
+    return NextResponse.json({ error: "Authentication could not be verified" }, { status: 503 });
+  }
 
   const contentLength = Number(request.headers.get("content-length") ?? 0);
   if (contentLength > MAX_REQUEST_LENGTH) {
@@ -342,16 +443,157 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Message is required or request fields are invalid" }, { status: 400 });
   }
 
-  const { message, history } = parsedRequest.data;
+  const { message, conversationId, regenerateMessageId, editMessageId } = parsedRequest.data;
+  let activeConversationId = conversationId;
+  let history = parsedRequest.data.history;
+  try {
+    if (regenerateMessageId && !activeConversationId) {
+      return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+
+    let replacedMessageIds: string[] = [];
+    let editedUserMessageId: string | null = null;
+    let shouldSetConversationTitle = false;
+    if (editMessageId && !activeConversationId) {
+      return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+    if (activeConversationId) {
+      const conversation = await db.conversation.findFirst({
+        where: { id: activeConversationId, userId: user.id },
+        select: { id: true },
+      });
+      if (!conversation) {
+        return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+      }
+      const previousMessages = await db.message.findMany({
+        where: { conversationId: activeConversationId },
+        select: { id: true, role: true, content: true },
+        orderBy: { createdAt: "desc" },
+        take: regenerateMessageId || editMessageId ? 200 : 12,
+      });
+      const orderedMessages = previousMessages.reverse();
+      shouldSetConversationTitle = orderedMessages.length === 0 && !editMessageId && !regenerateMessageId;
+      if (editMessageId) {
+        const targetIndex = orderedMessages.findIndex((item) => item.id === editMessageId);
+        if (targetIndex < 0 || orderedMessages[targetIndex]?.role !== "user") {
+          return NextResponse.json({ error: "Message cannot be edited" }, { status: 400 });
+        }
+        editedUserMessageId = editMessageId;
+        history = [
+          ...orderedMessages.slice(0, targetIndex).flatMap((item) =>
+            (item.role === "user" || item.role === "assistant") && typeof item.content === "string"
+              ? [{ role: item.role as "user" | "assistant", content: item.content }]
+              : [],
+          ),
+          { role: "user" as const, content: message },
+        ].slice(-12);
+        replacedMessageIds = orderedMessages.slice(targetIndex + 1).map((item) => item.id);
+      } else if (regenerateMessageId) {
+        const targetIndex = orderedMessages.findIndex(
+          (item) => item.id === regenerateMessageId,
+        );
+        const previousUser = orderedMessages[targetIndex - 1];
+        if (
+          targetIndex < 1 ||
+          orderedMessages[targetIndex]?.role !== "assistant" ||
+          previousUser?.role !== "user" ||
+          previousUser.content !== message
+        ) {
+          return NextResponse.json({ error: "Message cannot be regenerated" }, { status: 400 });
+        }
+        history = orderedMessages
+          .slice(0, targetIndex)
+          .slice(-12)
+          .flatMap((item) =>
+            (item.role === "user" || item.role === "assistant") &&
+            typeof item.content === "string"
+              ? [{ role: item.role, content: item.content }]
+              : [],
+          );
+        replacedMessageIds = orderedMessages
+          .slice(targetIndex)
+          .map((item) => item.id);
+      } else {
+        history = orderedMessages
+        .flatMap((item) =>
+          (item.role === "user" || item.role === "assistant") &&
+          typeof item.content === "string"
+            ? [{ role: item.role, content: item.content }]
+            : [],
+        );
+      }
+    } else {
+      const conversation = await db.conversation.create({
+        data: {
+          userId: user.id,
+          title: message.slice(0, 80),
+        },
+        select: { id: true },
+      });
+      activeConversationId = conversation.id;
+    }
+
+    await db.$transaction(async (transaction) => {
+      if (replacedMessageIds.length) {
+        await transaction.message.deleteMany({
+          where: { id: { in: replacedMessageIds }, conversationId: activeConversationId },
+        });
+      }
+      if (editedUserMessageId) {
+        const updated = await transaction.message.updateMany({
+          where: { id: editedUserMessageId, conversationId: activeConversationId, role: "user" },
+          data: { content: message },
+        });
+        if (!updated.count) throw new Error("Edited user message no longer exists");
+      } else if (!replacedMessageIds.length) {
+        await transaction.message.create({
+          data: { conversationId: activeConversationId!, role: "user", content: message },
+        });
+      }
+      await transaction.conversation.update({
+        where: { id: activeConversationId! },
+        data: {
+          updatedAt: new Date(),
+          ...(shouldSetConversationTitle ? { title: message.slice(0, 80) } : {}),
+        },
+      });
+    });
+  } catch (error) {
+    console.error("AI Mentor conversation could not be saved:", error);
+    return NextResponse.json({ error: "Unable to save the conversation" }, { status: 500 });
+  }
+
+  const saveReply = async (reply: string) => {
+    const savedMessage = await db.$transaction(async (transaction) => {
+      const created = await transaction.message.create({
+        data: {
+          conversationId: activeConversationId!,
+          role: "assistant",
+          content: reply,
+        },
+        select: { id: true },
+      });
+      await transaction.conversation.update({
+        where: { id: activeConversationId! },
+        data: { updatedAt: new Date() },
+      });
+      return created;
+    });
+    return NextResponse.json(
+      { reply, conversationId: activeConversationId, messageId: savedMessage.id },
+      { headers: { "Cache-Control": "private, no-store" } },
+    );
+  };
   const backendUrl = process.env.DevHub_AI_BACKEND_URL || "http://127.0.0.1:8001";
   const deadline = Date.now() + MAX_REQUEST_DURATION_MS;
-  const server = createDevHubMcpServer(user.id);
+  const server = createDevHubMcpServer(user.id, user.supabaseId);
   const client = new Client({ name: "devhub-ai-mentor", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const evidence: EvidenceEntry[] = [];
   const executedCalls = new Set<string>();
   const authorizedProjectIds = new Set<string>();
   let projectCatalogLoaded = false;
+  let githubRepositoriesLoaded = false;
   let toolCallCount = 0;
 
   try {
@@ -368,10 +610,115 @@ export async function POST(request: Request) {
       (tool) => tool.name !== "database_list_accessible_projects",
     );
     const relevantToolNames = getRelevantToolNames(message);
+    const requiresProjectFacts = hasProjectDataIntent(message);
+    const requiresProjectCatalog = isProjectCatalogQuestion(message);
 
     if (!projectCatalogTool) {
       throw new Error("The authorized project catalog tool is not registered");
     }
+
+    if (requiresProjectFacts || requiresProjectCatalog) {
+      toolCallCount += 1;
+      const catalogResult = await client.callTool(
+        { name: "database_list_accessible_projects", arguments: {} },
+        undefined,
+        { timeout: 15_000 },
+      );
+      const catalogText = formatToolResult(catalogResult.content);
+      evidence.push({
+        tool: "database_list_accessible_projects",
+        result: catalogText || "The project database returned no data.",
+        isError: catalogResult.isError === true,
+      });
+      const catalogPayload = parseJsonResult(catalogText);
+      if (
+        catalogResult.isError !== true &&
+        catalogPayload &&
+        typeof catalogPayload === "object" &&
+        "projects" in catalogPayload &&
+        Array.isArray(catalogPayload.projects)
+      ) {
+        const projects = parseAccessibleProjects(catalogText);
+        for (const project of projects) {
+          authorizedProjectIds.add(project.id);
+        }
+        projectCatalogLoaded = true;
+
+        const databaseTools = [...relevantToolNames].filter(
+          (name) => name.startsWith("database_") || name.startsWith("get_"),
+        );
+        if (requiresProjectFacts && projects.length && databaseTools.length) {
+          const normalizedMessage = message.toLowerCase();
+          const namedProjects = projects.filter((project) =>
+            normalizedMessage.includes(project.name.toLowerCase()),
+          );
+          const targetProjects = namedProjects.length ? namedProjects : projects;
+
+          for (const project of targetProjects) {
+            for (const toolName of databaseTools) {
+              if (toolCallCount >= MAX_TOOL_CALLS) break;
+              toolCallCount += 1;
+              const arguments_ =
+                toolName === "database_list_project_tasks"
+                  ? {
+                      projectId: project.id,
+                      limit: isProjectProgressQuestion(message) ? 100 : 50,
+                    }
+                  : { projectId: project.id };
+              try {
+                const result = await client.callTool(
+                  { name: toolName, arguments: arguments_ },
+                  undefined,
+                  { timeout: 15_000 },
+                );
+                const text = formatToolResult(result.content);
+                evidence.push({
+                  tool: toolName,
+                  projectId: project.id,
+                  result: text || "The read tool returned no data.",
+                  isError: result.isError === true,
+                });
+              } catch (error) {
+                console.error(
+                  `AI Mentor MCP tool "${toolName}" failed:`,
+                  error instanceof Error ? error.name : "UnknownError",
+                );
+                evidence.push({
+                  tool: toolName,
+                  projectId: project.id,
+                  result: "The read-only tool call was rejected or unavailable.",
+                  isError: true,
+                });
+              }
+            }
+            if (toolCallCount >= MAX_TOOL_CALLS) break;
+          }
+        }
+      }
+    }
+
+    const requiresGitHubData = hasGitHubDataIntent(message);
+    if (requiresGitHubData) {
+      toolCallCount += 1;
+      try {
+        const result = await client.callTool({ name: "github_list_repositories", arguments: {} }, undefined, { timeout: 30_000 });
+        const text = formatToolResult(result.content);
+        evidence.push({ tool: "github_list_repositories", result: text || "GitHub returned no repository data.", isError: result.isError === true });
+        githubRepositoriesLoaded = result.isError !== true;
+      } catch (error) {
+        console.error("AI Mentor GitHub repository discovery failed:", error instanceof Error ? error.name : "UnknownError");
+        evidence.push({ tool: "github_list_repositories", result: "The authenticated GitHub repository list is unavailable.", isError: true });
+      }
+      if (!githubRepositoriesLoaded) {
+        return await saveReply("I couldn't retrieve repositories from the connected GitHub account. Check the GitHub connection and repository read permission, then try again.");
+      }
+    }
+
+    const fetchedDatabaseTools = new Set(
+      evidence
+        .filter((entry) => entry.tool.startsWith("database_") && entry.tool !== "database_list_accessible_projects")
+        .map((entry) => entry.tool),
+    );
 
     const asOllamaTool = (tool: (typeof registeredTools)[number]) => ({
       type: "function" as const,
@@ -385,9 +732,19 @@ export async function POST(request: Request) {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
       const tools = projectCatalogLoaded
         ? relevantToolNames.size
-          ? availableTools.filter((tool) => relevantToolNames.has(tool.name))
+          ? availableTools.filter(
+              (tool) =>
+                relevantToolNames.has(tool.name) &&
+                !fetchedDatabaseTools.has(tool.name),
+            )
           : availableTools
-        : [projectCatalogTool];
+        : requiresProjectFacts || requiresProjectCatalog
+          ? [projectCatalogTool]
+          : availableTools.filter((tool) =>
+              relevantToolNames.has(tool.name) &&
+              !(githubRepositoriesLoaded && tool.name === "github_list_repositories"),
+            );
+      if (tools.length === 0) break;
       const selection = await callLocalMentor(backendUrl, deadline, {
         message,
         history,
@@ -424,6 +781,9 @@ export async function POST(request: Request) {
         executedCalls.add(callKey);
 
         if (
+          (toolCall.name.startsWith("database_") ||
+            toolCall.name.startsWith("filesystem_") ||
+            toolCall.name.startsWith("get_")) &&
           toolCall.name !== "database_list_accessible_projects" &&
           (!projectCatalogLoaded ||
             typeof toolArguments.projectId !== "string" ||
@@ -482,8 +842,6 @@ export async function POST(request: Request) {
       }
     }
 
-    const requiresProjectFacts = hasProjectDataIntent(message);
-    const requiresProjectCatalog = isProjectCatalogQuestion(message);
     const hasDetailedEvidence = evidence.some(
       (entry) => entry.tool !== "database_list_accessible_projects" && !entry.isError,
     );
@@ -505,30 +863,44 @@ export async function POST(request: Request) {
         : requiresProjectCatalog
           ? "I couldn't retrieve your authorized project list."
           : "I couldn't retrieve the relevant project details from the available read-only sources.";
-      return NextResponse.json(
-        {
-          reply: sourceFailures.length
-            ? `${failure}\n\n**Source unavailable:** ${sourceFailures.join("; ")}`
-            : failure,
-        },
-        { headers: { "Cache-Control": "private, no-store" } },
+      return await saveReply(
+        sourceFailures.length
+          ? `${failure}\n\n**Source unavailable:** ${sourceFailures.join("; ")}`
+          : failure,
       );
     }
 
     if (requiresProjectFacts && projectCatalogLoaded && authorizedProjectIds.size === 0) {
-      return NextResponse.json(
-        { reply: "No projects are currently available to your account, so I couldn't retrieve project-specific facts." },
-        { headers: { "Cache-Control": "private, no-store" } },
+      return await saveReply(
+        "No projects are currently available to your account, so I couldn't retrieve project-specific facts.",
       );
+    }
+
+    const repositoryCountAnswer = formatRepositoryCountAnswer(message, evidence);
+    if (repositoryCountAnswer) return await saveReply(repositoryCountAnswer);
+
+    const unmetGitHubTools = [...relevantToolNames].filter((name) =>
+      name.startsWith("github_") && name !== "github_list_repositories" &&
+      !evidence.some((entry) => entry.tool === name && !entry.isError),
+    );
+    if (unmetGitHubTools.length) {
+      const failures = evidence.filter((entry) => unmetGitHubTools.includes(entry.tool) && entry.isError);
+      return await saveReply(failures.length
+        ? "I couldn't retrieve that GitHub information. " + failures.map((entry) => entry.result).join(" ")
+        : "I couldn't verify the requested GitHub details from the connected account.");
+    }
+
+    if (/\b(tasks?|task list)\b/i.test(message)) {
+      const taskAnswer = formatProjectTasksAnswer(evidence);
+      if (taskAnswer) {
+        return await saveReply(taskAnswer);
+      }
     }
 
     if (requiresProjectCatalog && isProjectProgressQuestion(message)) {
       const progressAnswer = formatProjectProgressAnswer(evidence);
       if (progressAnswer) {
-        return NextResponse.json(
-          { reply: progressAnswer },
-          { headers: { "Cache-Control": "private, no-store" } },
-        );
+        return await saveReply(progressAnswer);
       }
     }
 
@@ -555,10 +927,7 @@ export async function POST(request: Request) {
       ? `\n\n**Source unavailable:** ${sourceFailures.join("; ")}`
       : "";
 
-    return NextResponse.json(
-      { reply: `${finalResponse.reply.trim()}${sourceNote}`.trim() },
-      { headers: { "Cache-Control": "private, no-store" } },
-    );
+    return await saveReply(`${finalResponse.reply.trim()}${sourceNote}`.trim());
   } catch (error) {
     console.error("AI Mentor request failed:", error instanceof Error ? error.name : "UnknownError");
     return NextResponse.json(

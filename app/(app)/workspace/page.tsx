@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import {
   Boxes,
   FileCode,
@@ -37,7 +38,9 @@ type WorkspaceProject = {
   name: string;
   description: string | null;
   status: string;
-  role: "OWNER" | "MANAGER" | "DEVELOPER";
+  githubRepositoryFullName: string | null;
+  githubAccountLogin: string | null;
+  role: "OWNER" | "ADMIN" | "MEMBER" | "VIEWER";
   createdAt: string;
   user: { id: string; name: string; email: string; avatarUrl: string | null };
 };
@@ -49,7 +52,8 @@ type WorkspaceMember = {
   avatarUrl: string | null;
   jobTitle: string | null;
   skills: string[];
-  role: "OWNER" | "MANAGER" | "DEVELOPER";
+  role: "OWNER" | "ADMIN" | "MEMBER" | "VIEWER";
+  githubUsername: string | null;
   workload: { openTasks: number; estimateHours: number };
 };
 
@@ -62,6 +66,12 @@ type WorkspaceTask = {
   estimate: number | null;
   dueDate: string | null;
   completed: boolean;
+  githubIssueNumber: number | null;
+  githubIssueUrl: string | null;
+  githubIssueState: string | null;
+  githubPullRequestNumber: number | null;
+  githubPullRequestUrl: string | null;
+  githubPullRequestState: string | null;
   user: { id: string; name: string };
   assignee: Pick<WorkspaceMember, "id" | "name" | "email" | "avatarUrl" | "jobTitle" | "skills"> | null;
   milestone: { id: string; title: string } | null;
@@ -134,6 +144,7 @@ type PlanMilestone = {
 type PlanTask = {
   title: string;
   description: string;
+  suggestedRole: string;
   priority: "urgent" | "high" | "medium" | "low";
   estimate: number;
   milestoneIndex: number | null;
@@ -159,6 +170,38 @@ type PlanPreview = {
   assignments: PlanAssignment[];
   members: Array<{ id: string; name: string; jobTitle: string | null; skills: string[] }>;
   allocationNote: string | null;
+  warnings?: string[];
+};
+
+type WorkspaceInvitation = {
+  id: string;
+  email: string;
+  role: "ADMIN" | "MEMBER" | "VIEWER";
+  status: "PENDING" | "ACCEPTED" | "REJECTED" | "EXPIRED" | "CANCELLED";
+  expiresAt: string | null;
+  createdAt: string;
+};
+
+type ProjectGitHubState = {
+  repositoryFullName: string | null;
+  connectedByLogin: string | null;
+  githubUsername: string | null;
+  github:
+    | { status: "connected"; data: { profile: { login: string }; repositories: Array<{ fullName: string }> } }
+    | { status: "not_connected"; linked: false }
+    | { status: "reauthorize"; linked: true; reason: string }
+    | { status: "error"; linked: boolean; code: string }
+    | null;
+  repositoryDetail: {
+    branches: Array<{ name: string; lastCommitSha: string }>;
+    commits: Array<{
+      sha: string;
+      message: string;
+      author: string;
+      date: string | null;
+      htmlUrl: string;
+    }>;
+  } | null;
 };
 
 const emptyInsights: WorkspaceData["insights"] = {
@@ -233,6 +276,16 @@ export default function WorkspacePage() {
   const [inviteError, setInviteError] = React.useState("");
   const [inviteResult, setInviteResult] = React.useState("");
   const [isSavingInvite, setIsSavingInvite] = React.useState(false);
+  const [invitations, setInvitations] = React.useState<WorkspaceInvitation[]>([]);
+  const [memberError, setMemberError] = React.useState("");
+  const [memberSuccess, setMemberSuccess] = React.useState("");
+  const [githubProject, setGithubProject] = React.useState<ProjectGitHubState | null>(null);
+  const [repositoryChoice, setRepositoryChoice] = React.useState("");
+  const [githubError, setGithubError] = React.useState("");
+  const [githubSuccess, setGithubSuccess] = React.useState("");
+  const [githubBusy, setGithubBusy] = React.useState(false);
+  const [githubNames, setGithubNames] = React.useState<Record<string, string>>({});
+  const [pullRequestLinks, setPullRequestLinks] = React.useState<Record<string, string>>({});
 
   const refreshWorkspace = React.useCallback(async (projectId?: string) => {
     const sequence = ++requestSequence.current;
@@ -281,6 +334,7 @@ export default function WorkspacePage() {
   }, [selectedProjectId]);
 
   const project = workspace?.project ?? null;
+  const currentProjectId = project?.id;
   const projects = workspace?.projects ?? [];
   const members = workspace?.members ?? [];
   const projectTasks = workspace?.tasks ?? [];
@@ -288,7 +342,40 @@ export default function WorkspacePage() {
   const activities = workspace?.activities ?? [];
   const documents = workspace?.documents ?? [];
   const insights = workspace?.insights ?? emptyInsights;
-  const isManager = project?.role === "OWNER" || project?.role === "MANAGER";
+  const isManager = project?.role === "OWNER" || project?.role === "ADMIN";
+  const canEdit = project?.role !== undefined && project.role !== "VIEWER";
+
+  React.useEffect(() => {
+    if (!selectedProjectId || !currentProjectId) return;
+
+    let active = true;
+    void Promise.all([
+      apiRequest<ProjectGitHubState>(
+        `/api/workspace/github?projectId=${encodeURIComponent(selectedProjectId)}`,
+        { cache: "no-store" },
+      ),
+      isManager
+        ? apiRequest<{ invitations: WorkspaceInvitation[] }>(
+            `/api/workspace/invitations?projectId=${encodeURIComponent(selectedProjectId)}`,
+            { cache: "no-store" },
+          )
+        : Promise.resolve({ invitations: [] }),
+    ])
+      .then(([github, invitationData]) => {
+        if (!active) return;
+        setGithubProject(github);
+        setRepositoryChoice(github.repositoryFullName ?? "");
+        setInvitations(invitationData.invitations);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setGithubError(error instanceof Error ? error.message : "Unable to load collaboration settings");
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedProjectId, currentProjectId, isManager]);
   const completedTasks = projectTasks.filter((task) => task.completed || task.status === "DONE").length;
   const inFlightTasks = projectTasks.filter((task) => task.status === "IN_PROGRESS").length;
   const backlogTasks = projectTasks.filter((task) => task.status === "TODO").length;
@@ -366,7 +453,10 @@ export default function WorkspacePage() {
     setIsSavingPlan(true);
     setPlanError("");
     try {
-      const result = await apiRequest<{ projectId: string }>("/api/workspace/plan/approve", {
+      const result = await apiRequest<{
+        projectId: string;
+        githubIssues: Array<{ taskId: string; status: "created" | "failed"; url?: string; error?: string }>;
+      }>("/api/workspace/plan/approve", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -384,6 +474,20 @@ export default function WorkspacePage() {
       });
       setPlanOpen(false);
       setSelectedProjectId(result.projectId);
+      if (planPreview.mode === "manager") {
+        const failures = result.githubIssues.filter((issue) => issue.status === "failed").length;
+        setGithubSuccess(
+          failures
+            ? `Plan saved; ${failures} GitHub issue${failures === 1 ? "" : "s"} could not be created.`
+            : `${result.githubIssues.length} GitHub issue${result.githubIssues.length === 1 ? "" : "s"} created and assigned.`,
+        );
+        if (failures)         setGithubError(
+          result.githubIssues
+            .filter((issue) => issue.status === "failed")
+            .map((issue) => `Task ${issue.taskId.slice(-8)}: ${issue.error ?? "unknown error"}`)
+            .join("; "),
+        );
+      }
       await refreshWorkspace(result.projectId);
     } catch (error) {
       setPlanError(error instanceof Error ? error.message : "Unable to save the approved plan");
@@ -428,7 +532,7 @@ export default function WorkspacePage() {
     setInviteResult("");
     const form = new FormData(event.currentTarget);
     try {
-      const result = await apiRequest<{ delivery: string }>("/api/workspace/invitations", {
+      const result = await apiRequest<{ delivery: string; warning?: string | null }>("/api/workspace/invitations", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -438,11 +542,15 @@ export default function WorkspacePage() {
         }),
       });
       setInviteResult(
-        result.delivery === "not_configured"
-          ? "Invitation saved. Email delivery is not configured."
-          : "Invitation sent.",
+        result.warning ??
+          (result.delivery === "sent" ? "Invitation email sent." : "Invitation delivery failed."),
       );
       event.currentTarget.reset();
+      await refreshWorkspace(project.id);
+      const invitationData = await apiRequest<{ invitations: WorkspaceInvitation[] }>(
+        `/api/workspace/invitations?projectId=${encodeURIComponent(project.id)}`,
+      );
+      setInvitations(invitationData.invitations);
     } catch (error) {
       setInviteError(error instanceof Error ? error.message : "Unable to save invitation");
     } finally {
@@ -450,8 +558,173 @@ export default function WorkspacePage() {
     }
   }
 
+  async function updateMemberRole(memberId: string, role: WorkspaceMember["role"]) {
+    if (!project || role === "OWNER") return;
+    setMemberError("");
+    setMemberSuccess("");
+    try {
+      await apiRequest("/api/workspace/members", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId: project.id, userId: memberId, role }),
+      });
+      setMemberSuccess("Member role updated.");
+      await refreshWorkspace(project.id);
+    } catch (error) {
+      setMemberError(error instanceof Error ? error.message : "Unable to update member role");
+    }
+  }
+
+  async function saveMemberGitHub(memberId: string) {
+    if (!project) return;
+    setMemberError("");
+    setMemberSuccess("");
+    const githubUsername = githubNames[memberId]?.trim() || null;
+    try {
+      await apiRequest("/api/workspace/members", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId: project.id, userId: memberId, githubUsername }),
+      });
+      setMemberSuccess("GitHub username verified and saved.");
+      await refreshWorkspace(project.id);
+    } catch (error) {
+      setMemberError(error instanceof Error ? error.message : "Unable to save GitHub username");
+    }
+  }
+
+  async function removeMember(memberId: string) {
+    if (!project || !window.confirm("Remove this member from the project?")) return;
+    setMemberError("");
+    setMemberSuccess("");
+    try {
+      await apiRequest("/api/workspace/members", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId: project.id, userId: memberId }),
+      });
+      setMemberSuccess("Member removed.");
+      await refreshWorkspace(project.id);
+    } catch (error) {
+      setMemberError(error instanceof Error ? error.message : "Unable to remove member");
+    }
+  }
+
+  async function updateInvitation(invitationId: string, action: "resend" | "cancel") {
+    setMemberError("");
+    setMemberSuccess("");
+    try {
+      await apiRequest(`/api/workspace/invitations/${encodeURIComponent(invitationId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      setMemberSuccess(action === "resend" ? "Invitation email resent." : "Invitation cancelled.");
+      const response = await apiRequest<{ invitations: WorkspaceInvitation[] }>(
+        `/api/workspace/invitations?projectId=${encodeURIComponent(project!.id)}`,
+      );
+      setInvitations(response.invitations);
+    } catch (error) {
+      setMemberError(error instanceof Error ? error.message : "Unable to update invitation");
+    }
+  }
+
+  async function saveRepository() {
+    if (!project) return;
+    setGithubBusy(true);
+    setGithubError("");
+    setGithubSuccess("");
+    try {
+      const result = await apiRequest<Pick<ProjectGitHubState, "repositoryFullName" | "connectedByLogin">>(
+        "/api/workspace/github",
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            projectId: project.id,
+            repositoryFullName: repositoryChoice || null,
+          }),
+        },
+      );
+      const refreshed = await apiRequest<ProjectGitHubState>(
+        `/api/workspace/github?projectId=${encodeURIComponent(project.id)}`,
+        { cache: "no-store" },
+      );
+      setGithubProject(refreshed);
+      setGithubSuccess(result.repositoryFullName ? "Repository access verified and saved." : "Repository disconnected.");
+    } catch (error) {
+      setGithubError(error instanceof Error ? error.message : "Unable to save GitHub repository");
+    } finally {
+      setGithubBusy(false);
+    }
+  }
+
+  async function connectOwnGitHub() {
+    if (!project) return;
+    setGithubBusy(true);
+    setGithubError("");
+    setGithubSuccess("");
+    try {
+      const result = await apiRequest<{ githubUsername: string; verified: true }>("/api/workspace/github", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId: project.id, connectOwnAccount: true }),
+      });
+      setGithubProject((current) =>
+        current ? { ...current, githubUsername: result.githubUsername } : current,
+      );
+      setGithubSuccess(`Connected GitHub account @${result.githubUsername}.`);
+      await refreshWorkspace(project.id);
+    } catch (error) {
+      setGithubError(error instanceof Error ? error.message : "Unable to connect GitHub account");
+    } finally {
+      setGithubBusy(false);
+    }
+  }
+
+  async function linkPullRequest(taskId: string) {
+    const pullRequestUrl = pullRequestLinks[taskId]?.trim();
+    if (!pullRequestUrl) return;
+    setGithubBusy(true);
+    setGithubError("");
+    setGithubSuccess("");
+    try {
+      await apiRequest("/api/workspace/github/tasks", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ taskId, pullRequestUrl }),
+      });
+      setGithubSuccess("Verified pull request linked to task.");
+      await refreshWorkspace(project?.id);
+    } catch (error) {
+      setGithubError(error instanceof Error ? error.message : "Unable to verify pull request");
+    } finally {
+      setGithubBusy(false);
+    }
+  }
+
+  async function syncGitHubTasks() {
+    if (!project) return;
+    setGithubBusy(true);
+    setGithubError("");
+    setGithubSuccess("");
+    try {
+      const result = await apiRequest<{ synced: number; failed: number }>("/api/workspace/github/tasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId: project.id }),
+      });
+      setGithubSuccess(`Synced ${result.synced} GitHub record${result.synced === 1 ? "" : "s"}${result.failed ? `; ${result.failed} failed` : ""}.`);
+      await refreshWorkspace(project.id);
+    } catch (error) {
+      setGithubError(error instanceof Error ? error.message : "Unable to sync GitHub records");
+    } finally {
+      setGithubBusy(false);
+    }
+  }
+
   const selectedProjectRole = projects.find((item) => item.id === planProjectId)?.role;
-  const canUseManagerMode = selectedProjectRole === "OWNER" || selectedProjectRole === "MANAGER";
+  const canUseManagerMode = selectedProjectRole === "OWNER" || selectedProjectRole === "ADMIN";
 
   return (
     <>
@@ -496,7 +769,7 @@ export default function WorkspacePage() {
               variant="primary"
               size="sm"
               data-testid="workspace-new-task"
-              disabled={!project}
+              disabled={!project || !canEdit}
               onClick={() => {
                 setTaskError("");
                 setTaskOpen(true);
@@ -669,11 +942,41 @@ export default function WorkspacePage() {
                   <p className="px-4 py-3 text-[12px] text-text-muted">No tasks have been saved to this project.</p>
                 )}
                 {projectTasks.map((task) => (
-                  <div key={task.id} data-testid={`workspace-task-${task.id}`} className="flex items-center gap-3 px-4 py-2.5">
+                  <div key={task.id} data-testid={`workspace-task-${task.id}`} className="flex flex-wrap items-center gap-3 px-4 py-2.5">
                     <span className="font-mono text-[11px] text-text-muted">{task.id.slice(-8)}</span>
                     <p className="min-w-0 flex-1 truncate text-[12px] text-text-primary">{task.title}</p>
                     <Avatar name={task.assignee?.name ?? task.user.name} size="sm" />
                     <StatusBadge status={taskStatus(task.status)} />
+                    {task.githubIssueUrl && (
+                      <a href={task.githubIssueUrl} target="_blank" rel="noreferrer" className="text-[11px] text-accent hover:underline">
+                        Issue #{task.githubIssueNumber} · {task.githubIssueState}
+                      </a>
+                    )}
+                    {task.githubPullRequestUrl && (
+                      <a href={task.githubPullRequestUrl} target="_blank" rel="noreferrer" className="text-[11px] text-accent hover:underline">
+                        PR #{task.githubPullRequestNumber} · {task.githubPullRequestState}
+                      </a>
+                    )}
+                    {!task.githubPullRequestUrl && project?.role !== "VIEWER" && (
+                      <form
+                        className="flex items-center gap-1"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void linkPullRequest(task.id);
+                        }}
+                      >
+                        <Input
+                          aria-label={`Pull request URL for ${task.title}`}
+                          className="h-7 w-[180px] px-2 text-[10px]"
+                          placeholder="https://github.com/.../pull/123"
+                          value={pullRequestLinks[task.id] ?? ""}
+                          onChange={(event) =>
+                            setPullRequestLinks((current) => ({ ...current, [task.id]: event.target.value }))
+                          }
+                        />
+                        <Button size="xs" variant="subtle" disabled={githubBusy}>Link PR</Button>
+                      </form>
+                    )}
                   </div>
                 ))}
               </div>
@@ -725,35 +1028,137 @@ export default function WorkspacePage() {
           </TabsContent>
 
           <TabsContent value="members">
-            <Card>
-              <Table>
-                <THead>
-                  <TR>
-                    <TH>Member</TH>
-                    <TH>Role</TH>
-                    <TH>Email</TH>
-                    <TH className="text-right">Open tasks · hours</TH>
-                  </TR>
-                </THead>
-                <TBody>
-                  {members.map((member) => (
-                    <TR key={member.id} data-testid={`member-row-${member.id}`}>
-                      <TD>
-                        <span className="flex items-center gap-2">
-                          <Avatar name={member.name} size="sm" />
-                          <span className="text-text-primary">{member.name}</span>
-                        </span>
-                      </TD>
-                      <TD>{member.jobTitle || member.role}</TD>
-                      <TD className="font-mono text-[11px]">{member.email}</TD>
-                      <TD className="text-right text-text-primary">
-                        {member.workload.openTasks} · {member.workload.estimateHours}h
-                      </TD>
+            <div className="space-y-3">
+              {memberError && <p role="alert" className="text-[12px] text-danger">{memberError}</p>}
+              {memberSuccess && <p role="status" className="text-[12px] text-success">{memberSuccess}</p>}
+              <Card>
+                <Table>
+                  <THead>
+                    <TR>
+                      <TH>Member</TH>
+                      <TH>Role</TH>
+                      <TH>Email</TH>
+                      <TH>GitHub</TH>
+                      <TH className="text-right">Open tasks · hours</TH>
+                      {isManager && <TH className="text-right">Actions</TH>}
                     </TR>
-                  ))}
-                </TBody>
-              </Table>
-            </Card>
+                  </THead>
+                  <TBody>
+                    {members.map((member) => {
+                      const isOwner = member.id === project?.user.id;
+                      const roleProtected = project?.role === "ADMIN" && member.role === "ADMIN";
+                      return (
+                        <TR key={member.id} data-testid={`member-row-${member.id}`}>
+                          <TD>
+                            <span className="flex items-center gap-2">
+                              <Avatar name={member.name} size="sm" />
+                              <span className="text-text-primary">{member.name}</span>
+                            </span>
+                          </TD>
+                          <TD>
+                            {isManager ? (
+                              <select
+                                aria-label={`Role for ${member.name}`}
+                                className="h-7 rounded border border-border bg-surface px-1.5 text-[11px] text-text-primary"
+                                value={member.role}
+                                disabled={isOwner || roleProtected}
+                                onChange={(event) =>
+                                  void updateMemberRole(member.id, event.target.value as WorkspaceMember["role"])
+                                }
+                              >
+                                {isOwner && <option value="OWNER">Owner</option>}
+                                {project?.role === "OWNER" && <option value="ADMIN">Admin</option>}
+                                <option value="MEMBER">Member</option>
+                                <option value="VIEWER">Viewer</option>
+                              </select>
+                            ) : `${member.role[0]}${member.role.slice(1).toLowerCase()}`}
+                          </TD>
+                          <TD className="font-mono text-[11px]">{member.email}</TD>
+                          <TD>
+                            {isManager && !isOwner ? (
+                              <div className="flex min-w-[180px] items-center gap-1">
+                                <Input
+                                  aria-label={`GitHub username for ${member.name}`}
+                                  className="h-7 min-w-0 px-2 text-[11px]"
+                                  placeholder="GitHub username"
+                                  value={githubNames[member.id] ?? member.githubUsername ?? ""}
+                                  onChange={(event) =>
+                                    setGithubNames((current) => ({ ...current, [member.id]: event.target.value }))
+                                  }
+                                />
+                                <Button size="xs" variant="subtle" onClick={() => void saveMemberGitHub(member.id)}>
+                                  Verify
+                                </Button>
+                              </div>
+                            ) : member.githubUsername ? `@${member.githubUsername}` : "Not connected"}
+                          </TD>
+                          <TD className="text-right text-text-primary">
+                            {member.workload.openTasks} · {member.workload.estimateHours}h
+                          </TD>
+                          {isManager && (
+                            <TD className="text-right">
+                              {!isOwner && (
+                                <Button
+                                  size="xs"
+                                  variant="subtle"
+                                  disabled={roleProtected}
+                                  onClick={() => void removeMember(member.id)}
+                                >
+                                  Remove
+                                </Button>
+                              )}
+                            </TD>
+                          )}
+                        </TR>
+                      );
+                    })}
+                  </TBody>
+                </Table>
+              </Card>
+
+              {isManager && (
+                <Card>
+                  <div className="border-b border-border px-4 py-2.5">
+                    <p className="text-[13px] font-medium text-text-primary">Invitations</p>
+                    <p className="text-[11px] text-text-muted">Single-use email links expire after seven days.</p>
+                  </div>
+                  <Table>
+                    <THead>
+                      <TR>
+                        <TH>Email</TH>
+                        <TH>Role</TH>
+                        <TH>Status</TH>
+                        <TH>Expires</TH>
+                        <TH className="text-right">Actions</TH>
+                      </TR>
+                    </THead>
+                    <TBody>
+                      {invitations.map((invitation) => (
+                        <TR key={invitation.id}>
+                          <TD className="font-mono text-[11px]">{invitation.email}</TD>
+                          <TD>{`${invitation.role[0]}${invitation.role.slice(1).toLowerCase()}`}</TD>
+                          <TD><Badge variant={invitation.status === "PENDING" ? "warning" : "outline"}>{invitation.status}</Badge></TD>
+                          <TD>{formatDate(invitation.expiresAt)}</TD>
+                          <TD className="text-right">
+                            {invitation.status !== "ACCEPTED" && invitation.status !== "REJECTED" && (
+                              <>
+                                <Button size="xs" variant="subtle" onClick={() => void updateInvitation(invitation.id, "resend")}>Resend</Button>
+                                {invitation.status === "PENDING" && (
+                                  <Button size="xs" variant="subtle" onClick={() => void updateInvitation(invitation.id, "cancel")}>Cancel</Button>
+                                )}
+                              </>
+                            )}
+                          </TD>
+                        </TR>
+                      ))}
+                      {invitations.length === 0 && (
+                        <TR><TD colSpan={5} className="text-center text-text-muted">No invitations yet.</TD></TR>
+                      )}
+                    </TBody>
+                  </Table>
+                </Card>
+              )}
+            </div>
           </TabsContent>
 
           <TabsContent value="files">
@@ -794,27 +1199,131 @@ export default function WorkspacePage() {
           </TabsContent>
 
           <TabsContent value="branches">
-            <Card>
-              <div className="border-b border-border px-4 py-2.5">
-                <p className="text-[12px] text-text-muted">GitHub branch records are not connected to this workspace yet.</p>
-              </div>
+            <div className="space-y-3">
+              <Card className="space-y-3 p-4">
+                <div>
+                  <p className="text-[13px] font-medium text-text-primary">GitHub repository</p>
+                  <p className="mt-1 text-[11px] text-text-muted">
+                    Issues are created only after an approved team plan and only in this verified repository.
+                  </p>
+                </div>
+                {githubError && <p role="alert" className="text-[12px] text-danger">{githubError}</p>}
+                {githubSuccess && <p role="status" className="text-[12px] text-success">{githubSuccess}</p>}
+                <div className="flex flex-wrap items-end gap-2">
+                  {isManager && (
+                    <>
+                      <div className="min-w-[220px] flex-1">
+                        <Label htmlFor="workspace-github-repo">Repository</Label>
+                        {githubProject?.github?.status === "connected" ? (
+                          <select
+                            id="workspace-github-repo"
+                            className="mt-1 h-8 w-full rounded-md border border-border bg-surface px-2 text-[12px] text-text-primary"
+                            value={repositoryChoice}
+                            onChange={(event) => setRepositoryChoice(event.target.value)}
+                          >
+                            <option value="">No repository selected</option>
+                            {githubProject.github.data.repositories.map((repository) => (
+                              <option key={repository.fullName} value={repository.fullName}>{repository.fullName}</option>
+                            ))}
+                          </select>
+                        ) : (
+                          <p className="mt-1 text-[12px] text-text-secondary">
+                            {githubProject?.github?.status === "reauthorize"
+                              ? "Reconnect GitHub with repository access."
+                              : "Connect GitHub before selecting a repository."}
+                          </p>
+                        )}
+                      </div>
+                      {githubProject?.github?.status === "connected" ? (
+                        <Button size="sm" variant="primary" disabled={githubBusy} onClick={() => void saveRepository()}>
+                          {githubBusy ? "Verifying…" : "Save repository"}
+                        </Button>
+                      ) : (
+                        <Button size="sm" variant="secondary" asChild>
+                          <Link href="/settings">Connect GitHub</Link>
+                        </Button>
+                      )}
+                    </>
+                  )}
+                  {project?.role !== "VIEWER" && (
+                    <Button size="sm" variant="secondary" disabled={githubBusy} onClick={() => void connectOwnGitHub()}>
+                      {githubBusy ? "Verifying…" : "Verify my GitHub account"}
+                    </Button>
+                  )}
+                </div>
+                {githubProject?.repositoryFullName && (
+                  <p className="text-[11px] text-text-muted">
+                    Selected: <span className="font-mono text-text-secondary">{githubProject.repositoryFullName}</span>
+                    {githubProject.connectedByLogin && ` · managed by @${githubProject.connectedByLogin}`}
+                  </p>
+                )}
+                {isManager && githubProject?.repositoryFullName && (
+                  <Button size="sm" variant="secondary" disabled={githubBusy} onClick={() => void syncGitHubTasks()}>
+                    {githubBusy ? "Syncing…" : "Sync issues and pull requests"}
+                  </Button>
+                )}
+                <p className="text-[11px] text-text-muted">
+                  Your GitHub account: {githubProject?.githubUsername ? `@${githubProject.githubUsername}` : "not mapped"}.
+                  Connect your account from Settings first if verification fails.
+                </p>
+              </Card>
+              <Card>
+                <div className="border-b border-border px-4 py-2.5">
+                  <p className="text-[12px] text-text-muted">
+                    Live branches and recent commits from the selected repository. Ahead/behind comparisons are not provided.
+                  </p>
+                </div>
               <Table>
                 <THead>
                   <TR>
                     <TH>Branch</TH>
+                    <TH>Latest commit</TH>
                     <TH>Author</TH>
-                    <TH className="text-right">Ahead</TH>
-                    <TH className="text-right">Behind</TH>
-                    <TH className="text-right">Updated</TH>
+                    <TH>Updated</TH>
                   </TR>
                 </THead>
                 <TBody>
-                  <TR>
-                    <TD colSpan={5} className="text-center text-text-muted">No branch data is available from the connected integrations.</TD>
-                  </TR>
+                  {githubProject?.repositoryDetail?.branches.map((branch) => {
+                    const commit = githubProject.repositoryDetail?.commits.find(
+                      (item) => item.sha === branch.lastCommitSha,
+                    );
+                    return (
+                      <TR key={branch.name} data-testid={`github-branch-${branch.name}`}>
+                        <TD>
+                          <a
+                            href={`https://github.com/${githubProject.repositoryFullName}/tree/${branch.name.split("/").map(encodeURIComponent).join("/")}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-text-primary hover:text-accent"
+                          >
+                            {branch.name}
+                          </a>
+                        </TD>
+                        <TD>
+                          {commit ? (
+                            <a href={commit.htmlUrl} target="_blank" rel="noreferrer" className="text-text-secondary hover:text-accent">
+                              {commit.message}
+                            </a>
+                          ) : branch.lastCommitSha.slice(0, 7)}
+                        </TD>
+                        <TD>{commit?.author ?? "Not in recent commits"}</TD>
+                        <TD>{formatDate(commit?.date)}</TD>
+                      </TR>
+                    );
+                  })}
+                  {!githubProject?.repositoryDetail?.branches.length && (
+                    <TR>
+                      <TD colSpan={4} className="text-center text-text-muted">
+                        {githubProject?.repositoryFullName
+                          ? "Branch data is unavailable for this GitHub connection."
+                          : "Select and verify a repository to load branch data."}
+                      </TD>
+                    </TR>
+                  )}
                 </TBody>
               </Table>
-            </Card>
+              </Card>
+            </div>
           </TabsContent>
 
           <TabsContent value="activity">
@@ -866,7 +1375,7 @@ export default function WorkspacePage() {
                     }}
                   >
                     <option value="individual">Individual Developer</option>
-                    <option value="manager" disabled={!canUseManagerMode}>Manager / Team</option>
+                    <option value="manager" disabled={!canUseManagerMode}>Admin / Team</option>
                   </select>
                 </div>
                 <div>
@@ -881,7 +1390,7 @@ export default function WorkspacePage() {
                       const nextRole = projects.find((item) => item.id === nextProjectId)?.role;
                       setPlanPreview(null);
                       setPlanProjectId(nextProjectId);
-                      if (mode === "manager" && nextRole !== "OWNER" && nextRole !== "MANAGER") {
+                      if (mode === "manager" && nextRole !== "OWNER" && nextRole !== "ADMIN") {
                         setMode("individual");
                       }
                     }}
@@ -954,6 +1463,9 @@ export default function WorkspacePage() {
                   {planPreview.plan.fallbackReason && (
                     <p className="text-[11px] text-warning">{planPreview.plan.fallbackReason}</p>
                   )}
+                  {planPreview.warnings?.map((warning) => (
+                    <p key={warning} className="text-[11px] text-warning">{warning}</p>
+                  ))}
                   {planPreview.plan.risks.map((risk, index) => (
                     <p key={`plan-risk-${index}`} className="text-[11px] text-text-secondary">{risk}</p>
                   ))}
@@ -1004,6 +1516,14 @@ export default function WorkspacePage() {
                           maxLength={4000}
                         />
                         <div className="mt-2 grid gap-2 sm:grid-cols-3">
+                          <Input
+                            aria-label={`Task ${index + 1} suggested role`}
+                            value={task.suggestedRole}
+                            onChange={(event) =>
+                              updatePlanTask(index, { suggestedRole: event.target.value })
+                            }
+                            maxLength={80}
+                          />
                           <select
                             aria-label={`Task ${index + 1} priority`}
                             className="h-8 rounded-md border border-border bg-surface px-2 text-[12px] text-text-primary"
@@ -1154,18 +1674,19 @@ export default function WorkspacePage() {
               <div>
                 <Label htmlFor="workspace-invite-role">Project role</Label>
                 <select id="workspace-invite-role" name="role" className="mt-1 h-8 w-full rounded-md border border-border bg-surface px-2 text-[12px] text-text-primary">
-                  <option value="DEVELOPER">Developer</option>
-                  {project?.role === "OWNER" && <option value="MANAGER">Manager</option>}
+                  <option value="MEMBER">Member</option>
+                  <option value="VIEWER">Viewer</option>
+                  {project?.role === "OWNER" && <option value="ADMIN">Admin</option>}
                 </select>
               </div>
-              <p className="text-[11px] text-text-muted">Email delivery is not configured; the invitation will be recorded in the database.</p>
+              <p className="text-[11px] text-text-muted">An expiring, single-use invitation link will be delivered by email.</p>
               {inviteError && <p role="alert" className="text-[12px] text-danger">{inviteError}</p>}
               {inviteResult && <p role="status" className="text-[12px] text-success">{inviteResult}</p>}
             </div>
             <DialogFooter>
               <Button type="button" variant="secondary" size="sm" onClick={() => setInviteOpen(false)}>Close</Button>
               <Button type="submit" variant="primary" size="sm" disabled={isSavingInvite}>
-                {isSavingInvite ? "Saving…" : "Save invitation"}
+                {isSavingInvite ? "Sending…" : "Send invitation"}
               </Button>
             </DialogFooter>
           </form>

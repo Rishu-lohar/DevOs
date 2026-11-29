@@ -5,6 +5,8 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { getProjectAccess } from "@/lib/project-access";
 import {
+  getGitHubFileForMcp,
+  getGitHubReadmeForMcp,
   getGitHubRepositoryForMcp,
   GitHubIntegrationError,
   listGitHubRepositoriesForMcp,
@@ -18,15 +20,13 @@ import {
   containsSensitiveContent,
   SensitiveToolOutputError,
 } from "@/lib/mcp/sensitive-content";
+import { fetchIntelligenceInput } from "@/lib/intelligence/data";
+import { computeForecast } from "@/lib/intelligence/forecast";
+import { computePrioritization } from "@/lib/intelligence/prioritization";
+import { computeReadiness } from "@/lib/intelligence/readiness";
 
 class ProjectAuthorizationError extends Error {
   constructor(readonly code: "not_found" | "forbidden") {
-    super(code);
-  }
-}
-
-class ProjectRepositoryMappingError extends Error {
-  constructor(readonly code: "not_configured" | "not_mapped" | "unavailable") {
     super(code);
   }
 }
@@ -38,52 +38,12 @@ async function requireProjectAccess(userId: string, projectId: string) {
   return access;
 }
 
-function getMappedProjectRepositories(projectId: string) {
-  const mappingValue = process.env.DEVHUB_MCP_PROJECT_REPOSITORIES;
-  if (!mappingValue) throw new ProjectRepositoryMappingError("not_configured");
-
-  let mapping: unknown;
-  try {
-    mapping = JSON.parse(mappingValue);
-  } catch {
-    throw new ProjectRepositoryMappingError("not_configured");
-  }
-  if (!mapping || typeof mapping !== "object" || Array.isArray(mapping)) {
-    throw new ProjectRepositoryMappingError("not_configured");
-  }
-
-  const configured = (mapping as Record<string, unknown>)[projectId];
-  const repositories =
-    typeof configured === "string"
-      ? [configured]
-      : Array.isArray(configured) && configured.every((item) => typeof item === "string")
-        ? configured
-        : [];
-  if (
-    repositories.length === 0 ||
-    repositories.some((repository) => !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository))
-  ) {
-    throw new ProjectRepositoryMappingError("not_mapped");
-  }
-  return [...new Set(repositories.map((repository) => repository.toLowerCase()))];
-}
-
 function safeToolError(error: unknown) {
   if (error instanceof ProjectAuthorizationError) {
     return error.code === "not_found" ? "Project not found." : "You are not a member of this project.";
   }
   if (error instanceof ProjectFilesystemError) return error.message;
   if (error instanceof SensitiveToolOutputError) return error.message;
-  if (error instanceof ProjectRepositoryMappingError) {
-    switch (error.code) {
-      case "not_configured":
-        return "GitHub tools are disabled until project repository mappings are configured.";
-      case "not_mapped":
-        return "No GitHub repository is configured for this project.";
-      case "unavailable":
-        return "A configured project repository is not accessible to the connected GitHub account.";
-    }
-  }
   if (error instanceof GitHubIntegrationError) {
     switch (error.code) {
       case "unauthenticated":
@@ -129,7 +89,7 @@ async function executeReadTool(
   }
 }
 
-export function createDevHubMcpServer(userId: string) {
+export function createDevHubMcpServer(userId: string, supabaseUserId: string) {
   const server = new McpServer({
     name: "devhub-readonly-tools",
     version: "1.0.0",
@@ -309,41 +269,180 @@ export function createDevHubMcpServer(userId: string) {
     {
       description: "List repositories accessible to the authenticated user's connected GitHub account.",
       annotations: readOnlyAnnotations,
-      inputSchema: { projectId: z.string().min(1).max(128) },
+      inputSchema: {},
     },
-    async ({ projectId }) =>
+    async () =>
       executeReadTool("github_list_repositories", async () => {
-        await requireProjectAccess(userId, projectId);
-        const mappedRepositories = getMappedProjectRepositories(projectId);
-        const repositories = await listGitHubRepositoriesForMcp(userId);
-        const allowed = repositories.filter((repository) =>
-          mappedRepositories.includes(repository.fullName.toLowerCase()),
-        );
-        if (allowed.length !== mappedRepositories.length) {
-          throw new ProjectRepositoryMappingError("unavailable");
-        }
-        return allowed;
+        const repositories = await listGitHubRepositoriesForMcp(supabaseUserId);
+        return { repositoryCount: repositories.length, repositories };
       }),
   );
 
   server.registerTool(
     "github_get_repository",
     {
-      description: "Read branches, recent commits, and pull requests for a repository accessible to the connected GitHub account.",
+      description: "Read branches, recent commits, issues, and pull requests for a repository accessible to the connected GitHub account.",
       annotations: readOnlyAnnotations,
       inputSchema: {
-        projectId: z.string().min(1).max(128),
         repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).max(250),
       },
     },
-    async ({ projectId, repository }) =>
-      executeReadTool("github_get_repository", async () => {
+    async ({ repository }) =>
+      executeReadTool("github_get_repository", async () =>
+        getGitHubRepositoryForMcp(supabaseUserId, repository),
+      ),
+  );
+
+  server.registerTool(
+    "github_read_readme",
+    {
+      description: "Read the README content from a repository accessible to the authenticated user's connected GitHub account.",
+      annotations: readOnlyAnnotations,
+      inputSchema: { repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).max(250) },
+    },
+    async ({ repository }) => executeReadTool("github_read_readme", async () =>
+      getGitHubReadmeForMcp(supabaseUserId, repository),
+    ),
+  );
+
+  server.registerTool(
+    "github_read_file",
+    {
+      description: "Read a UTF-8 text file by path from a repository accessible to the authenticated user's connected GitHub account.",
+      annotations: readOnlyAnnotations,
+      inputSchema: {
+        repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).max(250),
+        path: z.string().trim().min(1).max(512),
+      },
+    },
+    async ({ repository, path }) => executeReadTool("github_read_file", async () =>
+      getGitHubFileForMcp(supabaseUserId, repository, path),
+    ),
+  );
+
+  server.registerTool(
+    "get_delivery_forecast",
+    {
+      description:
+        "Compute the probabilistic delivery forecast (P50/P80/P90 dates, on-time probability, milestone risks, drift status, and critical chain tasks) for an authorized project.",
+      annotations: readOnlyAnnotations,
+      inputSchema: {
+        projectId: z.string().min(1).max(128),
+      },
+    },
+    async ({ projectId }) =>
+      executeReadTool("get_delivery_forecast", async () => {
         await requireProjectAccess(userId, projectId);
-        const mappedRepositories = getMappedProjectRepositories(projectId);
-        if (!mappedRepositories.includes(repository.toLowerCase())) {
-          throw new ProjectRepositoryMappingError("not_mapped");
-        }
-        return getGitHubRepositoryForMcp(userId, repository);
+        const input = await fetchIntelligenceInput(projectId, supabaseUserId, userId);
+        const forecast = computeForecast(input);
+        return {
+          projectId,
+          projectName: input.projectName,
+          p50: forecast.p50?.toISOString() ?? null,
+          p80: forecast.p80?.toISOString() ?? null,
+          p90: forecast.p90?.toISOString() ?? null,
+          onTimeProb: forecast.onTimeProb,
+          expectedRemainingHours: Math.round(forecast.expectedRemainingHours * 10) / 10,
+          milestoneRisks: forecast.milestoneRisks,
+          driftStatus: forecast.driftStatus,
+          dataQuality: forecast.dataQuality,
+          conformalApplied: forecast.conformalApplied,
+          conformalNote: forecast.conformalNote,
+          cycleError: forecast.cycleError,
+          warnings: forecast.warnings,
+        };
+      }),
+  );
+
+  server.registerTool(
+    "get_next_best_task",
+    {
+      description:
+        "Return the algorithmically ranked next best task and top prioritized tasks with factor breakdowns, blockers, and plain-language reasons for an authorized project.",
+      annotations: readOnlyAnnotations,
+      inputSchema: {
+        projectId: z.string().min(1).max(128),
+      },
+    },
+    async ({ projectId }) =>
+      executeReadTool("get_next_best_task", async () => {
+        await requireProjectAccess(userId, projectId);
+        const input = await fetchIntelligenceInput(projectId, supabaseUserId, userId);
+        const forecast = computeForecast(input);
+        const prioritization = computePrioritization(input, forecast.taskCriticality);
+        return {
+          projectId,
+          projectName: input.projectName,
+          nextBestTask: prioritization.nextBestTask,
+          topRankedTasks: prioritization.rankedTasks.slice(0, 8),
+          weights: prioritization.weights,
+        };
+      }),
+  );
+
+  server.registerTool(
+    "get_project_readiness",
+    {
+      description:
+        "Compute the advisory project readiness score, status (Not Ready / Needs Attention / Almost Ready / Ready for Review), signal breakdown, critical blockers, and recommended fixes before publishing.",
+      annotations: readOnlyAnnotations,
+      inputSchema: {
+        projectId: z.string().min(1).max(128),
+      },
+    },
+    async ({ projectId }) =>
+      executeReadTool("get_project_readiness", async () => {
+        await requireProjectAccess(userId, projectId);
+        const input = await fetchIntelligenceInput(projectId, supabaseUserId, userId);
+        const forecast = computeForecast(input);
+        const readiness = computeReadiness(input, forecast);
+        return {
+          projectId,
+          projectName: input.projectName,
+          ...readiness,
+        };
+      }),
+  );
+
+  server.registerTool(
+    "get_project_risks",
+    {
+      description:
+        "Summarize delivery delays, critical-path bottlenecks, blocked tasks, drift warnings, milestone miss probabilities, and readiness blockers for an authorized project.",
+      annotations: readOnlyAnnotations,
+      inputSchema: {
+        projectId: z.string().min(1).max(128),
+      },
+    },
+    async ({ projectId }) =>
+      executeReadTool("get_project_risks", async () => {
+        await requireProjectAccess(userId, projectId);
+        const input = await fetchIntelligenceInput(projectId, supabaseUserId, userId);
+        const forecast = computeForecast(input);
+        const readiness = computeReadiness(input, forecast);
+        const blockedTasks = input.tasks
+          .filter((t) => t.status === "BLOCKED")
+          .map((t) => ({ id: t.id, title: t.title }));
+        const topCriticalTasks = forecast.taskCriticality
+          .filter((tc) => tc.criticalityIndex > 0.25)
+          .sort((a, b) => b.criticalityIndex - a.criticalityIndex)
+          .slice(0, 5)
+          .map((tc) => ({
+            taskId: tc.taskId,
+            title: input.tasks.find((t) => t.id === tc.taskId)?.title ?? tc.taskId,
+            criticalityIndex: tc.criticalityIndex,
+          }));
+        return {
+          projectId,
+          projectName: input.projectName,
+          cycleError: forecast.cycleError,
+          driftStatus: forecast.driftStatus,
+          milestoneRisks: forecast.milestoneRisks,
+          blockedTasks,
+          topCriticalTasks,
+          criticalReadinessBlockers: readiness.criticalBlockers,
+          warnings: forecast.warnings,
+        };
       }),
   );
 

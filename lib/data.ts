@@ -364,13 +364,6 @@ export const mentorSeedThread = [
   },
 ];
 
-export const notifications = [
-  { id: "nt1", title: "PR #145 needs your review", detail: "DevHub-platform · Meera Shah requested review", time: "12m ago", unread: true },
-  { id: "nt2", title: "Checks failed on #88", detail: "repository-analyzer · 2 failing jobs", time: "1h ago", unread: true },
-  { id: "nt3", title: "AI Mentor finished analysis", detail: "3 suggestions ready", time: "3h ago", unread: true },
-  { id: "nt4", title: "Sprint 14 ends tomorrow", detail: "6 open tasks remaining", time: "1d ago", unread: false },
-];
-
 export const dashboardStats = [
   { id: "ds1", label: "Active projects", value: "6", delta: "+2", trend: "up" as const, hint: "vs last sprint" },
   { id: "ds2", label: "Tasks completed", value: "23", delta: "+15%", trend: "up" as const, hint: "velocity" },

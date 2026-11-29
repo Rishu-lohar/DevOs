@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { FieldError, Input, Label } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/feedback";
 import { AuthDivider, AuthHeading, OAuthButtons } from "@/components/auth/auth-parts";
+import { getPostAuthDestination } from "@/lib/navigation";
 
 export default function SignupPage() {
   const router = useRouter();
@@ -28,12 +29,19 @@ export default function SignupPage() {
   const onSubmit = async ({ name, email, password }: SignupValues) => {
     setAuthError(null);
     try {
+      const destination = getPostAuthDestination(
+        new URLSearchParams(window.location.search).get("next"),
+      );
+      const emailRedirect = new URL("/auth/callback", window.location.origin);
+      if (destination !== "/dashboard") {
+        emailRedirect.searchParams.set("next", destination);
+      }
       const { data, error } = await createClient().auth.signUp({
         email,
         password,
         options: {
           data: { full_name: name },
-          emailRedirectTo: `${window.location.origin}/auth/callback?next=/dashboard`,
+          emailRedirectTo: emailRedirect.toString(),
         },
       });
 
@@ -43,7 +51,7 @@ export default function SignupPage() {
       }
 
       if (data.session) {
-        router.replace("/dashboard");
+        router.replace(destination);
         router.refresh();
         return;
       }
@@ -142,6 +150,15 @@ export default function SignupPage() {
         Already have an account?{" "}
         <Link
           href="/login"
+          onClick={(event) => {
+            const destination = getPostAuthDestination(
+              new URLSearchParams(window.location.search).get("next"),
+            );
+            if (destination !== "/dashboard") {
+              event.preventDefault();
+              router.push(`/login?next=${encodeURIComponent(destination)}`);
+            }
+          }}
           data-testid="signup-login-link"
           className="font-medium text-accent hover:underline"
         >

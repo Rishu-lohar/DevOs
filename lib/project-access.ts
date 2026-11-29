@@ -1,6 +1,6 @@
 import { db } from "@/lib/db";
 
-export type ProjectRole = "OWNER" | "MANAGER" | "DEVELOPER";
+export type ProjectRole = "OWNER" | "ADMIN" | "MEMBER" | "VIEWER";
 
 export async function getProjectAccess(projectId: string, userId: string) {
   const project = await db.project.findUnique({
@@ -10,6 +10,8 @@ export async function getProjectAccess(projectId: string, userId: string) {
       name: true,
       description: true,
       userId: true,
+      githubRepositoryFullName: true,
+      githubAccountLogin: true,
       members: {
         where: { userId },
         select: { role: true },
@@ -28,5 +30,9 @@ export async function getProjectAccess(projectId: string, userId: string) {
 }
 
 export function canManageProject(role: ProjectRole | null) {
-  return role === "OWNER" || role === "MANAGER";
+  return role === "OWNER" || role === "ADMIN";
+}
+
+export function canEditProject(role: ProjectRole | null) {
+  return role === "OWNER" || role === "ADMIN" || role === "MEMBER";
 }

@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { getAuthenticatedPrismaUser } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { taskRelations, updateTaskSchema } from "@/lib/task-validation";
-import { canManageProject, getProjectAccess } from "@/lib/project-access";
+import { canEditProject, canManageProject, getProjectAccess } from "@/lib/project-access";
 
 type RouteContext = { params: Promise<{ taskId: string }> };
 
@@ -49,12 +49,15 @@ export async function PATCH(request: Request, { params }: RouteContext) {
   try {
     const existing = await db.task.findUnique({
       where: { id: taskId },
-      select: { id: true, userId: true, projectId: true, assigneeId: true },
+      select: { id: true, userId: true, projectId: true, assigneeId: true, status: true, startedAt: true },
     });
     if (!existing) return NextResponse.json({ error: "Task not found" }, { status: 404 });
     const access = await getProjectAccess(existing.projectId, currentUser.id);
     if (!access?.role) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+    if (!canEditProject(access.role)) {
+      return NextResponse.json({ error: "Viewer role is read-only" }, { status: 403 });
     }
     if (
       !canManageProject(access.role) &&
@@ -79,10 +82,39 @@ export async function PATCH(request: Request, { params }: RouteContext) {
     }
 
     const { completed, status, dueDate, ...fields } = result.data;
+
+    // Compute timing fields for calibration
+    const now = new Date();
+    const resolvedStatus = status
+      ? status
+      : completed !== undefined
+        ? completed ? "DONE" : "TODO"
+        : existing.status;
+
+    const timingUpdates: { startedAt?: Date | null; completedAt?: Date | null } = {};
+    if (resolvedStatus === "IN_PROGRESS" && existing.status !== "IN_PROGRESS") {
+      // First transition to IN_PROGRESS: set startedAt (only if not already set)
+      if (!existing.startedAt) timingUpdates.startedAt = now;
+    }
+    if (resolvedStatus === "DONE" && existing.status !== "DONE") {
+      timingUpdates.completedAt = now;
+      if (!existing.startedAt) timingUpdates.startedAt = now; // set startedAt if missing
+    }
+    if (
+      resolvedStatus !== "DONE" &&
+      resolvedStatus !== "IN_PROGRESS" &&
+      existing.status === "DONE"
+    ) {
+      // Task reopened: clear timing
+      timingUpdates.startedAt = null;
+      timingUpdates.completedAt = null;
+    }
+
     const task = await db.task.update({
       where: { id: taskId },
       data: {
         ...fields,
+        ...timingUpdates,
         ...(dueDate !== undefined
           ? { dueDate: dueDate ? new Date(`${dueDate}T00:00:00.000Z`) : null }
           : {}),

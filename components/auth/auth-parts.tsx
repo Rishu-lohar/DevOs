@@ -5,6 +5,7 @@ import { GithubIcon } from "@/components/icons/github";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/feedback";
 import { createClient } from "@/lib/supabase/client";
+import { getPostAuthDestination } from "@/lib/navigation";
 
 function GoogleGlyph() {
   return (
@@ -17,7 +18,13 @@ function GoogleGlyph() {
   );
 }
 
-export function OAuthButtons({ verb = "Continue" }: { verb?: string }) {
+export function OAuthButtons({
+  verb = "Continue",
+  next,
+}: {
+  verb?: string;
+  next?: string;
+}) {
   const [pendingProvider, setPendingProvider] = React.useState<
     "google" | "github" | null
   >(null);
@@ -27,12 +34,18 @@ export function OAuthButtons({ verb = "Continue" }: { verb?: string }) {
     setError(null);
     setPendingProvider(provider);
     try {
+      const requestedDestination =
+        next ?? new URLSearchParams(window.location.search).get("next");
+      const destination = getPostAuthDestination(requestedDestination);
+      const callback = new URL("/auth/callback", window.location.origin);
+      if (provider === "github") callback.searchParams.set("provider", "github");
+      if (destination !== "/dashboard") {
+        callback.searchParams.set("next", destination);
+      }
       const { error: authError } = await createClient().auth.signInWithOAuth({
         provider,
         options: {
-          redirectTo: `${window.location.origin}/auth/callback${
-            provider === "github" ? "?provider=github" : ""
-          }`,
+          redirectTo: callback.toString(),
           ...(provider === "github" ? { scopes: "read:user repo" } : {}),
         },
       });

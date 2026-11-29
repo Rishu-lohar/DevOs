@@ -56,9 +56,14 @@ export async function proxy(request: NextRequest) {
   );
 
   if ((isAuthenticated && isAuthPage) || (!isAuthenticated && isProtectedPage)) {
-    const redirectResponse = NextResponse.redirect(
-      new URL(isAuthenticated ? "/dashboard" : "/login", request.url),
-    );
+    const destination = new URL(isAuthenticated ? "/dashboard" : "/login", request.url);
+    if (!isAuthenticated) {
+      destination.searchParams.set(
+        "next",
+        `${request.nextUrl.pathname}${request.nextUrl.search}`,
+      );
+    }
+    const redirectResponse = NextResponse.redirect(destination);
     for (const cookie of response.cookies.getAll()) {
       redirectResponse.cookies.set(cookie);
     }

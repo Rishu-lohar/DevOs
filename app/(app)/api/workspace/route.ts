@@ -44,7 +44,7 @@ export async function GET(request: Request) {
       id: project.id,
       name: project.name,
       description: project.description,
-      role: project.userId === currentUser.id ? "OWNER" : project.members[0]?.role ?? "DEVELOPER",
+      role: project.userId === currentUser.id ? "OWNER" : project.members[0]?.role ?? "MEMBER",
     }));
 
     const selectedProjectId = requestedProjectId || projects[0]?.id;
@@ -88,15 +88,17 @@ export async function GET(request: Request) {
           name: true,
           description: true,
           status: true,
+          githubRepositoryFullName: true,
+          githubAccountLogin: true,
           createdAt: true,
           user: {
-            select: { id: true, name: true, email: true, avatarUrl: true, jobTitle: true, skills: true },
+            select: { id: true, name: true, email: true, avatarUrl: true, jobTitle: true, skills: true, githubUsername: true },
           },
           members: {
             select: {
               role: true,
               user: {
-                select: { id: true, name: true, email: true, avatarUrl: true, jobTitle: true, skills: true },
+                select: { id: true, name: true, email: true, avatarUrl: true, jobTitle: true, skills: true, githubUsername: true },
               },
             },
             orderBy: { createdAt: "asc" },
@@ -161,6 +163,7 @@ export async function GET(request: Request) {
       avatarUrl: string | null;
       jobTitle: string | null;
       skills: string[];
+      githubUsername: string | null;
       role: string;
     }>();
     memberMap.set(project.user.id, { ...project.user, role: "OWNER" });

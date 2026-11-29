@@ -16,8 +16,11 @@ export async function POST(request: Request) {
   if (!user) {
     return NextResponse.json({ error: "Authentication required" }, { status: 401 });
   }
+  if (!user.supabaseId) {
+    return NextResponse.json({ error: "Authentication could not be verified" }, { status: 503 });
+  }
 
-  const server = createDevHubMcpServer(user.id);
+  const server = createDevHubMcpServer(user.id, user.supabaseId);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,

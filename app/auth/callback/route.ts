@@ -2,21 +2,13 @@ import { NextResponse, type NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { storeGitHubProviderToken } from "@/lib/github";
 import { ensurePrismaUser } from "@/lib/ensure-prisma-user";
-
-const allowedDestinations = new Set([
-  "/dashboard",
-  "/github",
-  "/reset-password",
-]);
+import { getPostAuthDestination } from "@/lib/navigation";
 
 export async function GET(request: NextRequest) {
   const requestUrl = new URL(request.url);
   const code = requestUrl.searchParams.get("code");
   const requestedDestination = requestUrl.searchParams.get("next");
-  const destination =
-    requestedDestination && allowedDestinations.has(requestedDestination)
-      ? requestedDestination
-      : "/dashboard";
+  const destination = getPostAuthDestination(requestedDestination);
 
   if (!code) {
     const fallback =

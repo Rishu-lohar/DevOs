@@ -12,6 +12,29 @@ const GITHUB_TOKEN_COOKIE = "DevHub_github_provider_token";
 const GITHUB_TOKEN_USER_COOKIE = "DevHub_github_provider_user";
 const GITHUB_TOKEN_MAX_AGE = 60 * 60 * 24 * 30;
 const PAGE_SIZE = 100;
+const GITHUB_CACHE_TTL_MS = 60_000;
+const githubResponseCache = new Map<string, { expiresAt: number; value: unknown }>();
+
+function getCachedGitHubResponse<T>(key: string) {
+  const cached = githubResponseCache.get(key);
+  if (!cached) return undefined;
+  if (cached.expiresAt <= Date.now()) {
+    githubResponseCache.delete(key);
+    return undefined;
+  }
+  return cached.value as T;
+}
+
+function cacheGitHubResponse(key: string, value: unknown) {
+  if (githubResponseCache.size >= 200) {
+    for (const [cacheKey, entry] of githubResponseCache) {
+      if (entry.expiresAt <= Date.now() || githubResponseCache.size >= 180) {
+        githubResponseCache.delete(cacheKey);
+      }
+    }
+  }
+  githubResponseCache.set(key, { expiresAt: Date.now() + GITHUB_CACHE_TTL_MS, value });
+}
 
 export type GitHubRepository = {
   id: number;
@@ -50,6 +73,29 @@ export type GitHubRepositoryDetail = {
     message: string;
     author: string;
     date: string | null;
+    htmlUrl: string;
+  }[];
+};
+
+type GitHubMcpRepositoryDetail = {
+  fullName: string;
+  issues: { number: number; title: string; state: string; author: string; updatedAt: string; htmlUrl: string }[];
+  branches: { name: string; lastCommitSha: string }[];
+  commits: {
+    sha: string;
+    message: string;
+    author: string;
+    date: string | null;
+    htmlUrl: string;
+  }[];
+  pullRequests: {
+    number: number;
+    title: string;
+    state: string;
+    draft: boolean;
+    author: string;
+    createdAt: string;
+    updatedAt: string;
     htmlUrl: string;
   }[];
 };
@@ -132,6 +178,10 @@ type GitHubCommitResponse = {
   html_url: string;
 };
 
+type GitHubIssueResponse = {
+  number: number; title: string; state: string; html_url: string; updated_at: string; user: { login: string } | null; pull_request?: unknown;
+};
+type GitHubReadmeResponse = { name: string; path: string; html_url: string; encoding: string; content: string };
 type GitHubPullRequestResponse = {
   number: number;
   title: string;
@@ -316,11 +366,30 @@ async function getGitHubAccess(expectedSupabaseUserId?: string) {
   return { user, accessToken };
 }
 
-function apiErrorCode(response: Response) {
+export async function getOptionalGitHubAccessToken(
+  expectedSupabaseUserId: string,
+) {
+  try {
+    const { accessToken } = await getGitHubAccess(expectedSupabaseUserId);
+    return accessToken;
+  } catch (error) {
+    if (
+      error instanceof GitHubIntegrationError &&
+      (error.code === "not_connected" || error.code === "missing_token")
+    ) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+function apiErrorCode(response: Response, message = "") {
   if (response.status === 403 || response.status === 429) {
     if (
       response.status === 429 ||
-      response.headers.get("x-ratelimit-remaining") === "0"
+      response.headers.get("x-ratelimit-remaining") === "0" ||
+      response.headers.has("retry-after") ||
+      /rate.?limit|abuse detection/i.test(message)
     ) {
       return new GitHubIntegrationError("rate_limit");
     }
@@ -340,12 +409,15 @@ async function githubResponse(
   accessToken: string,
   path: string,
   login: string | null = null,
+  requestOptions: Pick<RequestInit, "method" | "body"> = {},
 ) {
   const endpoint = `${GITHUB_API}${path}`;
   let response: Response;
   try {
     response = await fetch(endpoint, {
+      ...requestOptions,
       headers: {
+        ...(requestOptions.body ? { "Content-Type": "application/json" } : {}),
         Accept: "application/vnd.github+json",
         Authorization: `Bearer ${accessToken}`,
         "X-GitHub-Api-Version": GITHUB_API_VERSION,
@@ -389,7 +461,7 @@ async function githubResponse(
       login,
     };
     logGitHubFailure(upstream);
-    const error = apiErrorCode(response);
+    const error = apiErrorCode(response, message);
     throw new GitHubIntegrationError(error.code, upstream);
   }
   return response;
@@ -401,6 +473,21 @@ async function githubGet<T>(
   login: string | null = null,
 ): Promise<T> {
   const response = await githubResponse(accessToken, path, login);
+  return (await response.json()) as T;
+}
+
+async function githubRequest<T>(
+  accessToken: string,
+  path: string,
+  body: unknown,
+  login: string | null = null,
+): Promise<T> {
+  const response = await githubResponse(
+    accessToken,
+    path,
+    login,
+    { method: "POST", body: JSON.stringify(body) },
+  );
   return (await response.json()) as T;
 }
 
@@ -733,6 +820,9 @@ function makeActivitySeries(
 
 export async function getGitHubAnalytics(): Promise<GitHubAnalytics> {
   const { accessToken, user } = await getGitHubAccess();
+  const cacheKey = `analytics:${user.id}`;
+  const cached = getCachedGitHubResponse<GitHubAnalytics>(cacheKey);
+  if (cached) return cached;
   const metadataLogin = user.user_metadata.user_name;
   const profile = await githubGet<GitHubProfileResponse>(
     accessToken,
@@ -876,7 +966,7 @@ export async function getGitHubAnalytics(): Promise<GitHubAnalytics> {
     .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt))
     .slice(0, 10);
 
-  return {
+  const result: GitHubAnalytics = {
     account: { login: profile.login, name: profile.name },
     contributionCount: collection.contributionCalendar.totalContributions,
     contributionDays,
@@ -906,6 +996,8 @@ export async function getGitHubAnalytics(): Promise<GitHubAnalytics> {
       .slice(0, 10),
     recentActivity,
   };
+  cacheGitHubResponse(cacheKey, result);
+  return result;
 }
 
 async function getAllRepositories(
@@ -985,6 +1077,22 @@ async function fetchOverview(accessToken: string): Promise<GitHubOverview> {
 
 async function getMcpGitHubContext(expectedSupabaseUserId: string, fullName?: string) {
   const { accessToken, user } = await getGitHubAccess(expectedSupabaseUserId);
+  const cacheKey = `mcp-repositories:${user.id}`;
+  const cached = getCachedGitHubResponse<{
+    login: string;
+    repositories: GitHubRepositoryResponse[];
+  }>(cacheKey);
+  if (cached) {
+    if (
+      fullName &&
+      !cached.repositories.some(
+        (repository) => repository.full_name.toLowerCase() === fullName.toLowerCase(),
+      )
+    ) {
+      throw new GitHubIntegrationError("not_found");
+    }
+    return { accessToken, ...cached };
+  }
   const metadataLogin = user.user_metadata.user_name;
   const profileResponse = await githubResponse(
     accessToken,
@@ -1006,12 +1114,13 @@ async function getMcpGitHubContext(expectedSupabaseUserId: string, fullName?: st
   ) {
     throw new GitHubIntegrationError("not_found");
   }
+  cacheGitHubResponse(cacheKey, { login: profile.login, repositories });
   return { accessToken, login: profile.login, repositories };
 }
 
 export async function listGitHubRepositoriesForMcp(expectedSupabaseUserId: string) {
   const { repositories } = await getMcpGitHubContext(expectedSupabaseUserId);
-  return repositories.slice(0, 100).map((repository) => ({
+  return repositories.map((repository) => ({
     fullName: repository.full_name,
     description: repository.description,
     visibility: repository.private ? "private" : "public",
@@ -1022,29 +1131,44 @@ export async function listGitHubRepositoriesForMcp(expectedSupabaseUserId: strin
   }));
 }
 
+export async function getGitHubReadmeForMcp(expectedSupabaseUserId: string, fullName: string) {
+  const { accessToken, login } = await getMcpGitHubContext(expectedSupabaseUserId, fullName);
+  const [owner, repository] = fullName.split("/");
+  const readme = await githubGet<GitHubReadmeResponse>(accessToken, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/readme`, login);
+  if (readme.encoding !== "base64") throw new GitHubIntegrationError("unavailable");
+  return { fullName, path: readme.path, htmlUrl: readme.html_url, content: Buffer.from(readme.content.replace(/\n/g, ""), "base64").toString("utf8").slice(0, 30_000) };
+}
+
+export async function getGitHubFileForMcp(expectedSupabaseUserId: string, fullName: string, filePath: string) {
+  const segments = filePath.split("/");
+  if (!filePath || filePath.startsWith("/") || segments.some((part) => !part || part === "." || part === "..")) throw new GitHubIntegrationError("not_found");
+  const { accessToken, login } = await getMcpGitHubContext(expectedSupabaseUserId, fullName);
+  const [owner, repository] = fullName.split("/");
+  const encodedPath = segments.map(encodeURIComponent).join("/");
+  const file = await githubGet<GitHubReadmeResponse>(accessToken, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/contents/${encodedPath}`, login);
+  if (file.encoding !== "base64") throw new GitHubIntegrationError("unavailable");
+  return { fullName, path: file.path, htmlUrl: file.html_url, content: Buffer.from(file.content.replace(/\n/g, ""), "base64").toString("utf8").slice(0, 30_000) };
+}
 export async function getGitHubRepositoryForMcp(
   expectedSupabaseUserId: string,
   fullName: string,
-) {
+): Promise<GitHubMcpRepositoryDetail> {
   const { accessToken, login } = await getMcpGitHubContext(expectedSupabaseUserId, fullName);
+  const cacheKey = `mcp-repository:${expectedSupabaseUserId}:${fullName.toLowerCase()}`;
+  const cached = getCachedGitHubResponse<GitHubMcpRepositoryDetail>(cacheKey);
+  if (cached) return cached;
   const [owner, repository] = fullName.split("/");
   const basePath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}`;
-  const [branches, commits, pullRequests] = await Promise.all([
+  const [branches, commits, pullRequests, issueResults] = await Promise.all([
     getAllBranches(accessToken, basePath),
-    githubGet<GitHubCommitResponse[]>(
-      accessToken,
-      `${basePath}/commits?per_page=10`,
-      login,
-    ),
-    githubGet<GitHubPullRequestResponse[]>(
-      accessToken,
-      `${basePath}/pulls?state=all&sort=updated&direction=desc&per_page=20`,
-      login,
-    ),
+    githubGet<GitHubCommitResponse[]>(accessToken, `${basePath}/commits?per_page=10`, login),
+    githubGet<GitHubPullRequestResponse[]>(accessToken, `${basePath}/pulls?state=all&sort=updated&direction=desc&per_page=20`, login),
+    githubGet<GitHubIssueResponse[]>(accessToken, `${basePath}/issues?state=all&sort=updated&direction=desc&per_page=20`, login),
   ]);
-  return {
+  const result: GitHubMcpRepositoryDetail = {
     fullName,
-    branches: branches.slice(0, 100).map((branch) => ({
+    issues: issueResults.filter((issue) => !issue.pull_request).map((issue) => ({ number: issue.number, title: issue.title, state: issue.state, author: issue.user?.login ?? "Unknown", updatedAt: issue.updated_at, htmlUrl: issue.html_url })),
+    branches: branches.map((branch) => ({
       name: branch.name,
       lastCommitSha: branch.commit.sha,
     })),
@@ -1066,12 +1190,22 @@ export async function getGitHubRepositoryForMcp(
       htmlUrl: pullRequest.html_url,
     })),
   };
+  cacheGitHubResponse(cacheKey, result);
+  return result;
 }
 
 export async function getGitHubWorkspace(): Promise<GitHubWorkspaceState> {
   try {
-    const { accessToken } = await getGitHubAccess();
-    return { status: "connected", data: await fetchOverview(accessToken) };
+    const { accessToken, user } = await getGitHubAccess();
+    const cacheKey = `workspace:${user.id}`;
+    const cached = getCachedGitHubResponse<GitHubWorkspaceState>(cacheKey);
+    if (cached) return cached;
+    const result: GitHubWorkspaceState = {
+      status: "connected",
+      data: await fetchOverview(accessToken),
+    };
+    cacheGitHubResponse(cacheKey, result);
+    return result;
   } catch (error) {
     if (!(error instanceof GitHubIntegrationError)) throw error;
 
@@ -1117,7 +1251,10 @@ export async function getGitHubRepositoryDetail(
     throw new GitHubIntegrationError("not_found");
   }
 
-  const { accessToken } = await getGitHubAccess();
+  const { accessToken, user } = await getGitHubAccess();
+  const cacheKey = `repository-detail:${user.id}:${fullName.toLowerCase()}`;
+  const cached = getCachedGitHubResponse<GitHubRepositoryDetail>(cacheKey);
+  if (cached) return cached;
   const basePath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}`;
   const [branches, commits] = await Promise.all([
     getAllBranches(accessToken, basePath),
@@ -1127,7 +1264,7 @@ export async function getGitHubRepositoryDetail(
     ),
   ]);
 
-  return {
+  const result: GitHubRepositoryDetail = {
     branches: branches.map((branch) => ({
       name: branch.name,
       lastCommitSha: branch.commit.sha,
@@ -1139,5 +1276,139 @@ export async function getGitHubRepositoryDetail(
       date: commit.commit.author?.date ?? null,
       htmlUrl: commit.html_url,
     })),
+  };
+  cacheGitHubResponse(cacheKey, result);
+  return result;
+}
+
+function parseGitHubRepositoryName(fullName: string) {
+  const [owner, repository, extra] = fullName.split("/");
+  if (
+    !owner ||
+    !repository ||
+    extra ||
+    !/^[A-Za-z0-9_.-]+$/.test(owner) ||
+    !/^[A-Za-z0-9_.-]+$/.test(repository) ||
+    owner === "." ||
+    owner === ".." ||
+    repository === "." ||
+    repository === ".."
+  ) {
+    throw new GitHubIntegrationError("not_found");
+  }
+  return { owner, repository };
+}
+
+export async function getGitHubIdentity() {
+  const { accessToken } = await getGitHubAccess();
+  const profile = await githubGet<GitHubProfileResponse>(accessToken, "/user");
+  return { login: profile.login, name: profile.name, avatarUrl: profile.avatar_url };
+}
+
+export async function verifyGitHubUsername(username: string) {
+  if (!/^[A-Za-z0-9-]+$/.test(username)) {
+    throw new GitHubIntegrationError("not_found");
+  }
+  const { accessToken } = await getGitHubAccess();
+  const result = await githubGet<{ login: string }>(
+    accessToken,
+    `/users/${encodeURIComponent(username)}`,
+  );
+  return result.login;
+}
+
+export async function verifyGitHubRepository(fullName: string) {
+  const { owner, repository } = parseGitHubRepositoryName(fullName);
+  const { accessToken } = await getGitHubAccess();
+  const result = await githubGet<{
+    full_name: string;
+    permissions?: { admin?: boolean; push?: boolean; pull?: boolean };
+  }>(accessToken, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}`);
+  return {
+    fullName: result.full_name,
+    canPush: result.permissions?.push === true || result.permissions?.admin === true,
+  };
+}
+
+export async function verifyGitHubCollaborator(fullName: string, username: string) {
+  const { owner, repository } = parseGitHubRepositoryName(fullName);
+  if (!/^[A-Za-z0-9-]+$/.test(username)) {
+    throw new GitHubIntegrationError("not_found");
+  }
+  const { accessToken } = await getGitHubAccess();
+  const result = await githubGet<{ permission: string }>(
+    accessToken,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/collaborators/${encodeURIComponent(username)}/permission`,
+  );
+  return result.permission;
+}
+
+export async function createGitHubIssue(
+  fullName: string,
+  input: { title: string; body: string; assignee: string | null },
+) {
+  const { owner, repository } = parseGitHubRepositoryName(fullName);
+  const { accessToken } = await getGitHubAccess();
+  const result = await githubRequest<{
+    number: number;
+    html_url: string;
+    state: "open" | "closed";
+  }>(accessToken, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/issues`, {
+    title: input.title,
+    body: input.body,
+    ...(input.assignee ? { assignees: [input.assignee] } : {}),
+  });
+  return { number: result.number, htmlUrl: result.html_url, state: result.state };
+}
+
+export async function findGitHubIssueByMarker(fullName: string, marker: string) {
+  const { accessToken } = await getGitHubAccess();
+  const query = `repo:${fullName} in:body "${marker}"`;
+  const result = await githubGet<{
+    items: Array<{
+      number: number;
+      html_url: string;
+      state: "open" | "closed";
+      pull_request?: unknown;
+    }>;
+  }>(accessToken, `/search/issues?q=${encodeURIComponent(query)}&per_page=10`);
+  const issue = result.items.find((item) => !item.pull_request);
+  return issue
+    ? { number: issue.number, htmlUrl: issue.html_url, state: issue.state }
+    : null;
+}
+
+export async function getGitHubIssue(fullName: string, number: number) {
+  const { owner, repository } = parseGitHubRepositoryName(fullName);
+  const { accessToken } = await getGitHubAccess();
+  const result = await githubGet<{
+    number: number;
+    html_url: string;
+    state: "open" | "closed";
+  }>(
+    accessToken,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/issues/${number}`,
+  );
+  return { number: result.number, htmlUrl: result.html_url, state: result.state };
+}
+
+export async function getGitHubPullRequest(fullName: string, number: number) {
+  const { owner, repository } = parseGitHubRepositoryName(fullName);
+  const { accessToken } = await getGitHubAccess();
+  const result = await githubGet<{
+    number: number;
+    html_url: string;
+    state: "open" | "closed";
+    merged: boolean;
+    draft: boolean;
+  }>(
+    accessToken,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/pulls/${number}`,
+  );
+  return {
+    number: result.number,
+    htmlUrl: result.html_url,
+    state: result.merged ? "merged" : result.state,
+    draft: result.draft,
   };
 }

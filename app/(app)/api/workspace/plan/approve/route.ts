@@ -2,6 +2,15 @@ import { NextResponse } from "next/server";
 import { getAuthenticatedPrismaUser } from "@/lib/auth";
 import { db } from "@/lib/db";
 import {
+  createGitHubIssue,
+  findGitHubIssueByMarker,
+  getGitHubIdentity,
+  GitHubIntegrationError,
+  verifyGitHubCollaborator,
+} from "@/lib/github";
+import { escapeHtml, sendBrevoEmail } from "@/lib/brevo";
+import { canEditProject, canManageProject, getProjectAccess } from "@/lib/project-access";
+import {
   approveWorkspacePlanRequestSchema,
   validatePlanReferences,
 } from "@/lib/workspace-validation";
@@ -50,6 +59,89 @@ export async function POST(request: Request) {
   }
 
   try {
+    if (projectId) {
+      const access = await getProjectAccess(projectId, currentUser.id);
+      if (!access) return NextResponse.json({ error: "Project not found" }, { status: 404 });
+      if (!canEditProject(access.role)) {
+        return NextResponse.json({ error: "Viewer role cannot approve or create project tasks" }, { status: 403 });
+      }
+      if (mode === "manager" && !canManageProject(access.role)) {
+        return NextResponse.json({ error: "Owner or Admin role is required for team plan approval" }, { status: 403 });
+      }
+    }
+
+    let githubRepository: string | null = null;
+    let githubAssignees = new Map<string, string>();
+    if (mode === "manager") {
+      if (!projectId || assigneeIds.some((id) => !id)) {
+        return NextResponse.json(
+          { error: "Team plans require every task to be assigned to a project Member" },
+          { status: 400 },
+        );
+      }
+
+      const projectSettings = await db.project.findUnique({
+        where: { id: projectId },
+        select: {
+          githubRepositoryFullName: true,
+          githubAccountLogin: true,
+        },
+      });
+      if (!projectSettings?.githubRepositoryFullName) {
+        return NextResponse.json(
+          { error: "Select a GitHub repository before approving a team plan" },
+          { status: 409 },
+        );
+      }
+
+      const identity = await getGitHubIdentity();
+      if (
+        !projectSettings.githubAccountLogin ||
+        identity.login.toLowerCase() !== projectSettings.githubAccountLogin.toLowerCase()
+      ) {
+        return NextResponse.json(
+          { error: "Connect the GitHub account configured for this project before approving tasks" },
+          { status: 403 },
+        );
+      }
+
+      const uniqueAssigneeIds = [...new Set(assigneeIds.filter((id): id is string => id !== null))];
+      const eligibleMembers = await db.projectMember.findMany({
+        where: {
+          projectId,
+          userId: { in: uniqueAssigneeIds },
+          role: "MEMBER",
+        },
+        select: { userId: true, user: { select: { githubUsername: true } } },
+      });
+      if (eligibleMembers.length !== uniqueAssigneeIds.length) {
+        return NextResponse.json({ error: "Every assignee must be a Member in this project" }, { status: 400 });
+      }
+      if (eligibleMembers.some((member) => !member.user.githubUsername)) {
+        return NextResponse.json(
+          { error: "Connect and map every assigned Member's GitHub account first" },
+          { status: 422 },
+        );
+      }
+
+      githubAssignees = new Map(
+        eligibleMembers.map((member) => [member.userId, member.user.githubUsername!]),
+      );
+      for (const username of new Set(githubAssignees.values())) {
+        const permission = await verifyGitHubCollaborator(
+          projectSettings.githubRepositoryFullName,
+          username,
+        );
+        if (permission !== "write" && permission !== "admin" && permission !== "maintain") {
+          return NextResponse.json(
+            { error: `GitHub user ${username} does not have write access to the selected repository` },
+            { status: 422 },
+          );
+        }
+      }
+      githubRepository = projectSettings.githubRepositoryFullName;
+    }
+
     const result = await db.$transaction(async (transaction) => {
       let targetProjectId = projectId;
 
@@ -76,8 +168,11 @@ export async function POST(request: Request) {
         if (!role) {
           return { error: "Forbidden", status: 403 } as const;
         }
-        if (mode === "manager" && role !== "OWNER" && role !== "MANAGER") {
-          return { error: "Manager role is required to approve team assignments", status: 403 } as const;
+        if (!canEditProject(role)) {
+          return { error: "Viewer role cannot approve or create project tasks", status: 403 } as const;
+        }
+        if (mode === "manager" && !canManageProject(role)) {
+          return { error: "Owner or Admin role is required to approve team assignments", status: 403 } as const;
         }
       } else if (newProject) {
         const createdProject = await transaction.project.create({
@@ -112,12 +207,12 @@ export async function POST(request: Request) {
           where: {
             projectId: targetProjectId,
             userId: { in: uniqueAssigneeIds },
-            role: "DEVELOPER",
+            role: "MEMBER",
           },
           select: { userId: true },
         });
         if (eligibleMembers.length !== uniqueAssigneeIds.length) {
-          return { error: "Every assignee must be a Developer in this project", status: 400 } as const;
+          return { error: "Every assignee must be a Member in this project", status: 400 } as const;
         }
       }
 
@@ -147,6 +242,8 @@ export async function POST(request: Request) {
             estimate: task.estimate,
             dueDate: toDueDate(task.dueDate),
             completed: false,
+            githubIssueRequired: mode === "manager",
+            githubRepositoryFullName: mode === "manager" ? githubRepository : null,
             projectId: targetProjectId,
             userId: currentUser.id,
             assigneeId: mode === "manager" ? assigneeIds[index] : null,
@@ -231,8 +328,91 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: result.error }, { status: result.status });
     }
 
-    return NextResponse.json(result, { status: 201 });
+    const githubIssues: Array<{
+      taskId: string;
+      status: "created" | "failed";
+      number?: number;
+      url?: string;
+      error?: string;
+    }> = [];
+    if (mode === "manager" && githubRepository) {
+      for (const [index, taskId] of result.taskIds.entries()) {
+        try {
+          const marker = `DevHub task: ${taskId}`;
+          const issue = await findGitHubIssueByMarker(githubRepository, marker) ??
+            await createGitHubIssue(githubRepository, {
+              title: plan.tasks[index]!.title,
+              body: `${plan.tasks[index]!.description}\n\n---\n${marker}`,
+              assignee: githubAssignees.get(assigneeIds[index]!) ?? null,
+            });
+          await db.task.update({
+            where: { id: taskId },
+            data: {
+              githubIssueNumber: issue.number,
+              githubIssueUrl: issue.htmlUrl,
+              githubIssueState: issue.state,
+            },
+          });
+          githubIssues.push({
+            taskId,
+            status: "created",
+            number: issue.number,
+            url: issue.htmlUrl,
+          });
+        } catch (error) {
+          const code = error instanceof GitHubIntegrationError ? error.code : "unavailable";
+          console.error("Approved task GitHub issue creation failed", { taskId, code });
+          githubIssues.push({ taskId, status: "failed", error: code });
+        }
+      }
+
+      try {
+        const assigned = await db.task.findMany({
+          where: { id: { in: result.taskIds }, assigneeId: { not: null } },
+          select: {
+            title: true,
+            assignee: { select: { email: true, name: true } },
+          },
+        });
+        const assignedByEmail = new Map<string, { name: string; titles: string[] }>();
+        for (const task of assigned) {
+          if (!task.assignee) continue;
+          const current = assignedByEmail.get(task.assignee.email) ?? {
+            name: task.assignee.name,
+            titles: [],
+          };
+          current.titles.push(task.title);
+          assignedByEmail.set(task.assignee.email, current);
+        }
+        for (const [email, assignment] of assignedByEmail) {
+          try {
+            await sendBrevoEmail({
+              to: email,
+              subject: `New DevHub tasks for ${plan.title}`,
+              htmlContent: `<p>Hi ${escapeHtml(assignment.name)}, you have been assigned ${assignment.titles.length} task${assignment.titles.length === 1 ? "" : "s"} in ${escapeHtml(plan.title)}.</p><ul>${assignment.titles.map((title) => `<li>${escapeHtml(title)}</li>`).join("")}</ul>`,
+              textContent: `You have been assigned ${assignment.titles.length} task(s) in ${plan.title}: ${assignment.titles.join(", ")}`,
+            });
+          } catch (error) {
+            console.error("Task assignment email alert failed", {
+              code: error instanceof Error && "code" in error ? error.code : "unexpected",
+            });
+          }
+        }
+      } catch (error) {
+        console.error("Unable to load recipients for task assignment emails:", error);
+      }
+    }
+
+    return NextResponse.json({ ...result, githubIssues }, { status: 201 });
   } catch (error) {
+    if (error instanceof GitHubIntegrationError) {
+      const status = error.code === "unauthenticated" ? 401
+        : error.code === "not_connected" ? 409
+          : error.code === "missing_token" || error.code === "scope" || error.code === "permission" ? 403
+            : error.code === "rate_limit" ? 429
+              : error.code === "not_found" ? 404 : 502;
+      return NextResponse.json({ error: error.code }, { status });
+    }
     console.error("Plan approval transaction failed:", error);
     return NextResponse.json({ error: "Unable to save the approved plan" }, { status: 500 });
   }

@@ -76,8 +76,7 @@ async function getProjectRoot(projectId: string) {
     if (
       relative.startsWith(`..${path.sep}`) ||
       relative === ".." ||
-      path.isAbsolute(relative) ||
-      !relative
+      path.isAbsolute(relative)
     ) {
       throw new ProjectFilesystemError("forbidden", "The project mapping is outside the configured filesystem root.");
     }

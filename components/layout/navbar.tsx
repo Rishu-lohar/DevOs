@@ -5,7 +5,6 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Bell, Menu, Moon, Search, Sun } from "lucide-react";
 import { useTheme } from "@/components/providers/theme-provider";
-import { notifications } from "@/lib/data";
 import type { AuthenticatedProfile } from "@/lib/auth";
 import { Avatar } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -18,6 +17,15 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { apiRequest } from "@/lib/client-api";
+
+type AppNotification = {
+  id: string;
+  title: string;
+  message: string;
+  readAt: string | null;
+  createdAt: string;
+};
 
 export function Navbar({
   onMenuClick,
@@ -28,9 +36,76 @@ export function Navbar({
 }) {
   const router = useRouter();
   const { theme, toggle } = useTheme();
-  const unread = notifications.filter((n) => n.unread).length;
+  const [notifications, setNotifications] = React.useState<AppNotification[]>([]);
+  const [unread, setUnread] = React.useState(0);
   const [logoutPending, setLogoutPending] = React.useState(false);
   const [logoutError, setLogoutError] = React.useState<string | null>(null);
+
+  const refreshNotifications = React.useCallback(async () => {
+    try {
+      const data = await apiRequest<{ notifications: AppNotification[]; unreadCount: number }>("/api/notifications", {
+        cache: "no-store",
+      });
+      setNotifications(data.notifications);
+      setUnread(data.unreadCount);
+    } catch (error) {
+      console.error("Unable to load notifications", error);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      if (active) void refreshNotifications();
+    };
+    refresh();
+    const interval = window.setInterval(refresh, 30000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [refreshNotifications]);
+
+  const markRead = async (id: string) => {
+    try {
+      await apiRequest("/api/notifications", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      setNotifications((current) =>
+        current.map((notification) =>
+          notification.id === id
+            ? { ...notification, readAt: new Date().toISOString() }
+            : notification,
+        ),
+      );
+      setUnread((count) => Math.max(0, count - 1));
+    } catch (error) {
+      console.error("Unable to mark notification as read", error);
+    }
+  };
+
+  const markAllRead = async () => {
+    try {
+      await apiRequest("/api/notifications", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ markAll: true }),
+      });
+      setNotifications((current) =>
+        current.map((notification) => ({
+          ...notification,
+          readAt: notification.readAt ?? new Date().toISOString(),
+        })),
+      );
+      setUnread(0);
+    } catch (error) {
+      console.error("Unable to mark notifications as read", error);
+    }
+  };
 
   const logout = async () => {
     setLogoutPending(true);
@@ -117,27 +192,48 @@ export function Navbar({
               <span className="text-[12px] font-medium text-text-primary">
                 Notifications
               </span>
-              <span className="text-[11px] text-text-muted">{unread} unread</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-text-muted">{unread} unread</span>
+                {unread > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void markAllRead()}
+                    className="text-[10px] text-accent hover:underline"
+                  >
+                    Mark all read
+                  </button>
+                )}
+              </div>
             </div>
             <div className="max-h-[280px] overflow-y-auto py-1">
-              {notifications.map((n) => (
-                <div
-                  key={n.id}
-                  data-testid={`notification-${n.id}`}
-                  className="flex gap-2 px-3 py-2 transition-colors duration-[140ms] hover:bg-surface-hover"
-                >
-                  <span
-                    className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${n.unread ? "bg-accent" : "bg-border-strong"}`}
-                  />
-                  <div className="min-w-0">
-                    <p className="truncate text-[12px] font-medium text-text-primary">
-                      {n.title}
-                    </p>
-                    <p className="truncate text-[11px] text-text-muted">{n.detail}</p>
-                    <p className="mt-0.5 text-[10px] text-text-muted">{n.time}</p>
-                  </div>
-                </div>
-              ))}
+              {notifications.map((notification) => {
+                const unreadItem = !notification.readAt;
+                return (
+                  <button
+                    key={notification.id}
+                    type="button"
+                    data-testid={`notification-${notification.id}`}
+                    onClick={() => unreadItem && void markRead(notification.id)}
+                    className="flex w-full gap-2 px-3 py-2 text-left transition-colors duration-[140ms] hover:bg-surface-hover"
+                  >
+                    <span
+                      className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${unreadItem ? "bg-accent" : "bg-border-strong"}`}
+                    />
+                    <span className="min-w-0">
+                      <span className="block truncate text-[12px] font-medium text-text-primary">
+                        {notification.title}
+                      </span>
+                      <span className="block truncate text-[11px] text-text-muted">{notification.message}</span>
+                      <span className="mt-0.5 block text-[10px] text-text-muted">
+                        {new Date(notification.createdAt).toLocaleString()}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+              {notifications.length === 0 && (
+                <p className="px-3 py-4 text-center text-[11px] text-text-muted">No notifications yet.</p>
+              )}
             </div>
           </DropdownMenuContent>
         </DropdownMenu>
