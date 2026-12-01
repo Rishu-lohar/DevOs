@@ -39,6 +39,8 @@ export const workspacePlanSchema = z.object({
 export const createWorkspacePlanRequestSchema = z.object({
   projectId: z.string().trim().min(1).optional(),
   projectName: z.string().trim().min(1).max(160).optional(),
+  projectDescription: z.string().trim().max(2000).optional(),
+  technologyStack: z.array(z.string().trim().min(1).max(60)).max(20).default([]),
   requirements: z.string().trim().min(1).max(20000),
   mode: z.enum(["individual", "manager"]),
 });
@@ -48,6 +50,8 @@ export const approveWorkspacePlanRequestSchema = z.object({
   newProject: z.object({
     name: z.string().trim().min(1).max(160),
     description: z.string().trim().max(2000).nullable(),
+    requirements: z.string().trim().min(1).max(20000),
+    technologyStack: z.array(z.string().trim().min(1).max(60)).max(20),
   }).optional(),
   mode: z.enum(["individual", "manager"]),
   requirements: z.string().trim().min(1).max(20000),

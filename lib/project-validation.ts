@@ -12,6 +12,13 @@ export const updateProjectSchema = z
     name: projectFields.name.optional(),
     description: projectFields.description,
     status: projectFields.status,
+    isPublic: z.boolean().optional(),
+    publicTechnologies: z
+      .array(z.string().trim().min(1).max(60))
+      .max(20)
+      .optional(),
+    showPublicOwner: z.boolean().optional(),
+    shareGithubRepository: z.boolean().optional(),
   })
   .refine((data) => Object.keys(data).length > 0, "At least one field is required");
 

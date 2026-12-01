@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   Boxes,
   FileCode,
@@ -110,6 +111,12 @@ type WorkspaceDocument = {
 type WorkspaceData = {
   projects: Array<Pick<WorkspaceProject, "id" | "name" | "description" | "role">>;
   project: WorkspaceProject | null;
+  projectContext: {
+    description: string | null;
+    projectType: "team" | "individual" | null;
+    requirements: string | null;
+    technologyStack: string[];
+  } | null;
   members: WorkspaceMember[];
   tasks: WorkspaceTask[];
   milestones: WorkspaceMilestone[];
@@ -253,6 +260,9 @@ function milestoneState(status: WorkspaceMilestone["status"]) {
 }
 
 export default function WorkspacePage() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const searchParamString = searchParams.toString();
   const [workspace, setWorkspace] = React.useState<WorkspaceData | null>(null);
   const [workspaceError, setWorkspaceError] = React.useState("");
   const [selectedProjectId, setSelectedProjectId] = React.useState("");
@@ -262,6 +272,9 @@ export default function WorkspacePage() {
   const [planOpen, setPlanOpen] = React.useState(false);
   const [planProjectId, setPlanProjectId] = React.useState("");
   const [projectName, setProjectName] = React.useState("");
+  const [projectDescription, setProjectDescription] = React.useState("");
+  const [technologyStack, setTechnologyStack] = React.useState("");
+  const [invitationEmails, setInvitationEmails] = React.useState("");
   const [requirements, setRequirements] = React.useState("");
   const [mode, setMode] = React.useState<"individual" | "manager">("individual");
   const [planPreview, setPlanPreview] = React.useState<PlanPreview | null>(null);
@@ -343,7 +356,6 @@ export default function WorkspacePage() {
   const documents = workspace?.documents ?? [];
   const insights = workspace?.insights ?? emptyInsights;
   const isManager = project?.role === "OWNER" || project?.role === "ADMIN";
-  const canEdit = project?.role !== undefined && project.role !== "VIEWER";
 
   React.useEffect(() => {
     if (!selectedProjectId || !currentProjectId) return;
@@ -382,15 +394,40 @@ export default function WorkspacePage() {
   const openTasks = projectTasks.filter((task) => !task.completed && task.status !== "DONE").length;
   const maximumWorkload = Math.max(1, ...insights.workload.map((item) => item.estimateHours));
 
-  function openPlanDialog() {
+  function openPlanDialog(createProject = false) {
     setPlanError("");
     setPlanPreview(null);
     setRequirements("");
     setProjectName("");
-    setPlanProjectId(selectedProjectId);
+    setProjectDescription("");
+    setTechnologyStack("");
+    setInvitationEmails("");
+    setPlanProjectId(createProject ? "" : selectedProjectId);
     setMode("individual");
     setPlanOpen(true);
   }
+
+  React.useEffect(() => {
+    const next = new URLSearchParams(searchParamString);
+    if (next.get("newProject") !== "1") return;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      setPlanError("");
+      setPlanPreview(null);
+      setRequirements("");
+      setProjectName("");
+      setProjectDescription("");
+      setTechnologyStack("");
+      setInvitationEmails("");
+      setPlanProjectId("");
+      setMode("individual");
+      setPlanOpen(true);
+    });
+    next.delete("newProject");
+    router.replace(next.size ? `/workspace?${next.toString()}` : "/workspace", { scroll: false });
+    return () => { active = false; };
+  }, [router, searchParamString]);
 
   function updatePlanTask(index: number, patch: Partial<PlanTask>) {
     setPlanPreview((current) =>
@@ -436,6 +473,10 @@ export default function WorkspacePage() {
         body: JSON.stringify({
           projectId: planProjectId || undefined,
           projectName: planProjectId ? undefined : projectName,
+          projectDescription: planProjectId ? undefined : projectDescription,
+          technologyStack: planProjectId
+            ? undefined
+            : technologyStack.split(",").map((item) => item.trim()).filter(Boolean),
           requirements,
           mode,
         }),
@@ -463,7 +504,12 @@ export default function WorkspacePage() {
           projectId: planPreview.projectId || undefined,
           newProject: planPreview.projectId
             ? undefined
-            : { name: projectName, description: requirements.slice(0, 2000) },
+            : {
+                name: projectName,
+                description: projectDescription,
+                requirements,
+                technologyStack: technologyStack.split(",").map((item) => item.trim()).filter(Boolean),
+              },
           mode: planPreview.mode,
           requirements,
           plan: planPreview.plan,
@@ -474,7 +520,24 @@ export default function WorkspacePage() {
       });
       setPlanOpen(false);
       setSelectedProjectId(result.projectId);
-      if (planPreview.mode === "manager") {
+      if (!planPreview.projectId && planPreview.mode === "manager" && invitationEmails.trim()) {
+        const emails = [...new Set(invitationEmails.split(/[\n,;]/).map((email) => email.trim().toLowerCase()).filter(Boolean))];
+        const outcomes = await Promise.allSettled(emails.map((email) =>
+          apiRequest("/api/workspace/invitations", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ projectId: result.projectId, email, role: "MEMBER" }),
+          }),
+        ));
+        const failed = outcomes.filter((outcome) => outcome.status === "rejected").length;
+        setWorkspaceError(failed
+          ? `Project and plan were saved, but ${failed} invitation${failed === 1 ? "" : "s"} could not be sent. You can retry from the Members tab.`
+          : "Project and plan were saved; team invitations were sent.");
+      }
+      if (!planPreview.projectId && planPreview.mode === "manager" && !invitationEmails.trim()) {
+        setWorkspaceError("Team project and generated tasks were saved. Invite members from the Members tab to assign tasks after they accept.");
+      }
+      if (planPreview.mode === "manager" && planPreview.projectId) {
         const failures = result.githubIssues.filter((issue) => issue.status === "failed").length;
         setGithubSuccess(
           failures
@@ -724,7 +787,7 @@ export default function WorkspacePage() {
   }
 
   const selectedProjectRole = projects.find((item) => item.id === planProjectId)?.role;
-  const canUseManagerMode = selectedProjectRole === "OWNER" || selectedProjectRole === "ADMIN";
+  const canUseManagerMode = !planProjectId || selectedProjectRole === "OWNER" || selectedProjectRole === "ADMIN";
 
   return (
     <>
@@ -732,7 +795,7 @@ export default function WorkspacePage() {
         title="AI Workspace"
         description={
           project
-            ? `${project.name} · ${project.role.toLowerCase()}`
+            ? `${project.name} · ${workspace?.projectContext?.projectType === "team" ? "Admin Team project" : workspace?.projectContext?.projectType === "individual" ? "Individual project" : "Project"} · ${project.role.toLowerCase()}`
             : "Create a personal project plan or choose a workspace"
         }
         actions={
@@ -753,6 +816,15 @@ export default function WorkspacePage() {
               </select>
             )}
             <Button
+              variant="primary"
+              size="sm"
+              data-testid="workspace-new-project"
+              onClick={() => openPlanDialog(true)}
+            >
+              <Plus className="h-3 w-3" />
+              New project
+            </Button>
+            <Button
               variant="secondary"
               size="sm"
               data-testid="workspace-invite"
@@ -764,19 +836,6 @@ export default function WorkspacePage() {
               }}
             >
               Invite member
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              data-testid="workspace-new-task"
-              disabled={!project || !canEdit}
-              onClick={() => {
-                setTaskError("");
-                setTaskOpen(true);
-              }}
-            >
-              <Plus className="h-3 w-3" />
-              New task
             </Button>
           </>
         }
@@ -869,7 +928,7 @@ export default function WorkspacePage() {
                           {insights.recommendationSource === "fallback" ? "Fallback" : "Ollama"}
                         </Badge>
                       )}
-                      <Button size="xs" variant="subtle" data-testid="workspace-generate-plan" onClick={openPlanDialog}>
+                      <Button size="xs" variant="subtle" data-testid="workspace-generate-plan" onClick={() => openPlanDialog()}>
                         Generate plan
                       </Button>
                     </div>
@@ -1372,10 +1431,11 @@ export default function WorkspacePage() {
                     onChange={(event) => {
                       setPlanPreview(null);
                       setMode(event.target.value as "individual" | "manager");
+                      if (event.target.value === "individual") setInvitationEmails("");
                     }}
                   >
-                    <option value="individual">Individual Developer</option>
-                    <option value="manager" disabled={!canUseManagerMode}>Admin / Team</option>
+                    <option value="individual">Individual</option>
+                    <option value="manager" disabled={!canUseManagerMode}>Admin Team</option>
                   </select>
                 </div>
                 <div>
@@ -1390,12 +1450,12 @@ export default function WorkspacePage() {
                       const nextRole = projects.find((item) => item.id === nextProjectId)?.role;
                       setPlanPreview(null);
                       setPlanProjectId(nextProjectId);
-                      if (mode === "manager" && nextRole !== "OWNER" && nextRole !== "ADMIN") {
+                      if (nextProjectId && mode === "manager" && nextRole !== "OWNER" && nextRole !== "ADMIN") {
                         setMode("individual");
                       }
                     }}
                   >
-                    <option value="">Create a personal project</option>
+                    <option value="">{mode === "manager" ? "Create an Admin Team project" : "Create a personal project"}</option>
                     {projects.map((item) => (
                       <option key={item.id} value={item.id}>{item.name}</option>
                     ))}
@@ -1403,19 +1463,57 @@ export default function WorkspacePage() {
                 </div>
               </div>
               {!planProjectId && (
-                <div>
-                  <Label htmlFor="plan-project-name">New project name</Label>
-                  <Input
-                    id="plan-project-name"
-                    data-testid="workspace-plan-project-name"
-                    value={projectName}
-                    onChange={(event) => {
-                      setPlanPreview(null);
-                      setProjectName(event.target.value);
-                    }}
-                    required
-                    maxLength={160}
+                <div className="space-y-3 rounded-lg border border-border p-3">
+                  <p className="text-[12px] font-medium text-text-primary">Project details</p>
+                  <div>
+                    <Label htmlFor="plan-project-name">Project name</Label>
+                    <Input
+                      id="plan-project-name"
+                      data-testid="workspace-plan-project-name"
+                      value={projectName}
+                      onChange={(event) => {
+                        setPlanPreview(null);
+                        setProjectName(event.target.value);
+                      }}
+                      required
+                      maxLength={160}
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="plan-project-description">Description</Label>
+                    <Textarea
+                      id="plan-project-description"
+                      value={projectDescription}
+                      onChange={(event) => setProjectDescription(event.target.value)}
+                      maxLength={2000}
+                      placeholder="What is this project for?"
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="plan-project-stack">Technology stack</Label>
+                    <Input
+                      id="plan-project-stack"
+                      value={technologyStack}
+                      onChange={(event) => setTechnologyStack(event.target.value)}
+                      maxLength={500}
+                      placeholder="TypeScript, Next.js, PostgreSQL"
+                    />
+                  </div>
+                </div>
+              )}
+              {!planProjectId && mode === "manager" && (
+                <div className="rounded-lg border border-border p-3">
+                  <Label htmlFor="plan-invite-emails">Invite team members (optional)</Label>
+                  <Textarea
+                    id="plan-invite-emails"
+                    value={invitationEmails}
+                    onChange={(event) => setInvitationEmails(event.target.value)}
+                    maxLength={2000}
+                    placeholder="Add email addresses separated by commas or new lines"
                   />
+                  <p className="mt-1 text-[11px] text-text-muted">
+                    Invitations are sent after the project is saved. Assignments can be made after members accept.
+                  </p>
                 </div>
               )}
               <div>
@@ -1495,7 +1593,7 @@ export default function WorkspacePage() {
                     {planPreview.plan.tasks.map((task, index) => (
                       <div key={`plan-task-${index}`} className="rounded-md border border-border p-3">
                         <div className="mb-2 flex items-center justify-between gap-2">
-                          <p className="text-[11px] font-medium text-text-muted">Task {index + 1}</p>
+                          <p className="text-[11px] font-medium text-text-muted">Task {index + 1} · Estimated effort</p>
                           <span className="text-[10px] text-text-muted">
                             {task.dependencies.length
                               ? `Depends on ${task.dependencies.map((dependency) => dependency + 1).join(", ")}`
@@ -1546,6 +1644,7 @@ export default function WorkspacePage() {
                               updatePlanTask(index, { estimate: Number(event.target.value) })
                             }
                           />
+                          <p className="self-center text-[11px] text-text-muted">Estimated effort: {task.estimate} hours</p>
                           {mode === "manager" && (
                             <select
                               aria-label={`Task ${index + 1} assignee`}
@@ -1605,7 +1704,7 @@ export default function WorkspacePage() {
                 disabled={!planPreview || isSavingPlan || isGenerating}
                 onClick={approvePlan}
               >
-                {isSavingPlan ? "Saving…" : "Approve and save"}
+                {isSavingPlan ? "Saving…" : "Create Project & Save"}
               </Button>
             </DialogFooter>
           </form>

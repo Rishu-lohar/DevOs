@@ -87,6 +87,9 @@ const starOptions = [
   { value: "100000", label: "100k+ stars" },
 ];
 
+const BOOKMARK_STORAGE_KEY = "devos-open-source-bookmarks";
+const LEGACY_BOOKMARK_STORAGE_KEY = "devhub-open-source-bookmarks";
+
 function errorText(code: string | undefined) {
   switch (code) {
     case "github_rate_limit":
@@ -158,13 +161,20 @@ export default function OpenSourcePage() {
   React.useEffect(() => {
     const timer = setTimeout(() => {
       try {
-        const saved = JSON.parse(localStorage.getItem("devhub-open-source-bookmarks") ?? "[]");
+        const savedValue =
+          localStorage.getItem(BOOKMARK_STORAGE_KEY) ??
+          localStorage.getItem(LEGACY_BOOKMARK_STORAGE_KEY) ??
+          "[]";
+        const saved = JSON.parse(savedValue);
         if (Array.isArray(saved)) {
           setBookmarks(
             [...new Set(saved.filter((name): name is string =>
               typeof name === "string" && isRepositoryName(name),
             ))].slice(0, 10),
           );
+          if (!localStorage.getItem(BOOKMARK_STORAGE_KEY)) {
+            localStorage.setItem(BOOKMARK_STORAGE_KEY, JSON.stringify(saved));
+          }
         }
       } catch {
         setBookmarkError("Saved bookmarks could not be read from this browser.");
@@ -286,7 +296,7 @@ export default function OpenSourcePage() {
       updated = [...bookmarks, fullName];
     }
     try {
-      localStorage.setItem("devhub-open-source-bookmarks", JSON.stringify(updated));
+      localStorage.setItem(BOOKMARK_STORAGE_KEY, JSON.stringify(updated));
       setBookmarks(updated);
     } catch {
       setBookmarkError("Bookmarks could not be saved in this browser.");

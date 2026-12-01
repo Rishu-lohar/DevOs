@@ -66,7 +66,7 @@ export default function SignupPage() {
     <div data-testid="signup-page">
       <AuthHeading
         title="Create your account"
-        subtitle="Join the DevHub developer community."
+        subtitle="Join the DevOS developer community."
       />
 
       <OAuthButtons verb="Sign up" />

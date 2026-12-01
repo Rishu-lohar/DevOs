@@ -66,7 +66,7 @@ export function LoginForm({
 
   return (
     <div data-testid="login-page">
-      <AuthHeading title="Welcome back" subtitle="Log in to your DevHub workspace." />
+      <AuthHeading title="Welcome back" subtitle="Log in to your DevOS workspace." />
 
       <OAuthButtons next={destination} />
       <div className="my-5">

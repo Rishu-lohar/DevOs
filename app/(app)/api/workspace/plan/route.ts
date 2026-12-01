@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedPrismaUser } from "@/lib/auth";
+import { getAiAgentHeaders } from "@/lib/ai-agent-auth";
+import { getAiBackendUrl } from "@/lib/ai-agent-config";
 import { db } from "@/lib/db";
 import { canManageProject, getProjectAccess } from "@/lib/project-access";
 import {
@@ -8,7 +10,7 @@ import {
   workspacePlanSchema,
 } from "@/lib/workspace-validation";
 
-const AI_BACKEND_URL = process.env.DevHub_AI_BACKEND_URL || "http://127.0.0.1:8001";
+const AI_BACKEND_URL = getAiBackendUrl();
 
 function terms(value: string) {
   return new Set(
@@ -64,7 +66,7 @@ export async function POST(request: Request) {
     );
   }
 
-  const { projectId, projectName, requirements, mode } = parsedRequest.data;
+  const { projectId, projectName, projectDescription, technologyStack, requirements, mode } = parsedRequest.data;
   const access = projectId ? await getProjectAccess(projectId, currentUser.id) : null;
   if (projectId && !access) {
     return NextResponse.json({ error: "Project not found" }, { status: 404 });
@@ -72,7 +74,7 @@ export async function POST(request: Request) {
   if (projectId && !access?.role) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
-  if (mode === "manager" && (!access || !canManageProject(access.role))) {
+  if (mode === "manager" && access && !canManageProject(access.role)) {
     return NextResponse.json(
       { error: "Team planning requires an Owner or Admin project role" },
       { status: 403 },
@@ -102,12 +104,17 @@ export async function POST(request: Request) {
         : Promise.resolve([]),
     ]);
 
+    const planningRequirements = [
+      projectDescription ? `Project description:\n${projectDescription}` : "",
+      `Project requirements:\n${requirements}`,
+      technologyStack.length ? `Technology stack:\n${technologyStack.join(", ")}` : "",
+    ].filter(Boolean).join("\n\n");
     const response = await fetch(`${AI_BACKEND_URL}/plan-project`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: getAiAgentHeaders(),
       body: JSON.stringify({
         project_name: access?.project.name || projectName || "Personal project",
-        requirements,
+        requirements: planningRequirements,
         mode,
         existing_tasks: existingTasks.map((task) => task.title),
       }),

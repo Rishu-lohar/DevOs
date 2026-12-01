@@ -1,7 +1,7 @@
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { NextResponse } from "next/server";
 import { getMcpAuthenticatedUser } from "@/lib/mcp/auth";
-import { createDevHubMcpServer } from "@/lib/mcp/tools";
+import { createDevOSMcpServer } from "@/lib/mcp/tools";
 
 export const runtime = "nodejs";
 
@@ -20,7 +20,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Authentication could not be verified" }, { status: 503 });
   }
 
-  const server = createDevHubMcpServer(user.id, user.supabaseId);
+  const server = createDevOSMcpServer(user.id, user.supabaseId);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,

@@ -78,13 +78,14 @@ const priorityMap: Record<Priority, { label: string; className: string }> = {
   low: { label: "Low", className: "text-text-muted" },
 };
 
-export function PriorityIndicator({ priority }: { priority: Priority }) {
-  const p = priorityMap[priority];
-  const bars = { urgent: 4, high: 3, medium: 2, low: 1 }[priority];
+export function PriorityIndicator({ priority }: { priority: Priority | string | null | undefined }) {
+  const normalizedPriority = priority && Object.hasOwn(priorityMap, priority) ? priority as Priority : "medium";
+  const p = priorityMap[normalizedPriority];
+  const bars = { urgent: 4, high: 3, medium: 2, low: 1 }[normalizedPriority];
   return (
     <span
       title={`${p.label} priority`}
-      data-testid={`priority-${priority}`}
+      data-testid={`priority-${normalizedPriority}`}
       className={cn("inline-flex items-end gap-[2px]", p.className)}
     >
       {[1, 2, 3, 4].map((i) => (

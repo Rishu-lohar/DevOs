@@ -1,13 +1,17 @@
 import { NextResponse } from "next/server";
-import { getAuthenticatedPrismaUser } from "@/lib/auth";
+import { getAuthenticatedPrismaUserSafe } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { taskRelations, updateTaskSchema } from "@/lib/task-validation";
-import { canEditProject, canManageProject, getProjectAccess } from "@/lib/project-access";
+import { canEditProject, canManageProject, getProjectAccess, isProjectMember } from "@/lib/project-access";
 
 type RouteContext = { params: Promise<{ taskId: string }> };
 
 export async function GET(_request: Request, { params }: RouteContext) {
-  const currentUser = await getAuthenticatedPrismaUser();
+  const auth = await getAuthenticatedPrismaUserSafe();
+  if (auth.unavailable) {
+    return NextResponse.json({ error: "Authentication service temporarily unavailable. Please retry." }, { status: 503 });
+  }
+  const currentUser = auth.user;
   if (!currentUser) {
     return NextResponse.json({ error: "Authentication required" }, { status: 401 });
   }
@@ -31,7 +35,11 @@ export async function GET(_request: Request, { params }: RouteContext) {
 }
 
 export async function PATCH(request: Request, { params }: RouteContext) {
-  const currentUser = await getAuthenticatedPrismaUser();
+  const auth = await getAuthenticatedPrismaUserSafe();
+  if (auth.unavailable) {
+    return NextResponse.json({ error: "Authentication service temporarily unavailable. Please retry." }, { status: 503 });
+  }
+  const currentUser = auth.user;
   if (!currentUser) {
     return NextResponse.json({ error: "Authentication required" }, { status: 401 });
   }
@@ -78,6 +86,12 @@ export async function PATCH(request: Request, { params }: RouteContext) {
       if (!targetAccess) return NextResponse.json({ error: "Project not found" }, { status: 404 });
       if (!canManageProject(targetAccess.role)) {
         return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+      }
+    }
+    if (result.data.assigneeId) {
+      const assignmentProjectId = result.data.projectId ?? existing.projectId;
+      if (!await isProjectMember(assignmentProjectId, result.data.assigneeId)) {
+        return NextResponse.json({ error: "Assignee must be an accepted project member" }, { status: 400 });
       }
     }
 
@@ -134,7 +148,11 @@ export async function PATCH(request: Request, { params }: RouteContext) {
 }
 
 export async function DELETE(_request: Request, { params }: RouteContext) {
-  const currentUser = await getAuthenticatedPrismaUser();
+  const auth = await getAuthenticatedPrismaUserSafe();
+  if (auth.unavailable) {
+    return NextResponse.json({ error: "Authentication service temporarily unavailable. Please retry." }, { status: 503 });
+  }
+  const currentUser = auth.user;
   if (!currentUser) {
     return NextResponse.json({ error: "Authentication required" }, { status: 401 });
   }

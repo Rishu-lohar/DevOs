@@ -9,6 +9,8 @@ const taskFields = {
   priority: z.enum(["urgent", "high", "medium", "low"]).nullable().optional(),
   estimate: z.number().int().min(1).max(160).nullable().optional(),
   dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  assigneeId: z.string().trim().min(1).nullable().optional(),
+  milestoneId: z.string().trim().min(1).nullable().optional(),
 };
 
 export const createTaskSchema = z.object({
@@ -25,6 +27,8 @@ export const updateTaskSchema = z
     priority: taskFields.priority,
     estimate: taskFields.estimate,
     dueDate: taskFields.dueDate,
+    assigneeId: taskFields.assigneeId,
+    milestoneId: taskFields.milestoneId,
     completed: z.boolean().optional(),
   })
   .refine((data) => Object.keys(data).length > 0, "At least one field is required");

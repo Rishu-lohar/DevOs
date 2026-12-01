@@ -1,5 +1,5 @@
 /**
- * DevHub Central Design Token System
+ * DevOS Central Design Token System
  * ---------------------------------------------------------------
  * SINGLE SOURCE OF TRUTH for the entire design language.
  * Every component consumes these tokens via CSS variables

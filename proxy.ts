@@ -1,6 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
-import { isMissingAuthSession } from "@/lib/auth";
+import { isMissingAuthSession, isRetryableAuthError } from "@/lib/auth";
 import { getSupabaseConfig } from "@/lib/supabase/config";
 
 const protectedPageRoots = [
@@ -9,6 +9,7 @@ const protectedPageRoots = [
   "/github",
   "/growth",
   "/industry",
+  "/intelligence",
   "/open-source",
   "/projects",
   "/settings",
@@ -46,7 +47,10 @@ export async function proxy(request: NextRequest) {
     if (error) throw error;
     isAuthenticated = authenticatedUser !== null;
   } catch (error) {
-    if (!isMissingAuthSession(error)) throw error;
+    if (!isMissingAuthSession(error) && !isRetryableAuthError(error)) throw error;
+    if (isRetryableAuthError(error)) {
+      console.warn("Supabase auth check temporarily unreachable in proxy:", error instanceof Error ? error.name : "UnknownError");
+    }
   }
 
   const pathname = request.nextUrl.pathname;

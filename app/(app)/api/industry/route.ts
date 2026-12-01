@@ -22,7 +22,7 @@ async function fetchJson<T>(
   const response = await fetch(url, {
     headers: {
       Accept: "application/json",
-      "User-Agent": "DevHub-Industry-Intelligence",
+      "User-Agent": "DevOS-Industry-Intelligence",
       ...Object.fromEntries(new Headers(headers).entries()),
     },
     cache: "no-store",

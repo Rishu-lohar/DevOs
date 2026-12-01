@@ -409,7 +409,7 @@ async function githubResponse(
   accessToken: string,
   path: string,
   login: string | null = null,
-  requestOptions: Pick<RequestInit, "method" | "body"> = {},
+  requestOptions: Pick<RequestInit, "method" | "body" | "signal"> = {},
 ) {
   const endpoint = `${GITHUB_API}${path}`;
   let response: Response;
@@ -471,8 +471,9 @@ async function githubGet<T>(
   accessToken: string,
   path: string,
   login: string | null = null,
+  requestOptions: Pick<RequestInit, "signal"> = {},
 ): Promise<T> {
-  const response = await githubResponse(accessToken, path, login);
+  const response = await githubResponse(accessToken, path, login, requestOptions);
   return (await response.json()) as T;
 }
 
@@ -1148,6 +1149,131 @@ export async function getGitHubFileForMcp(expectedSupabaseUserId: string, fullNa
   const file = await githubGet<GitHubReadmeResponse>(accessToken, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/contents/${encodedPath}`, login);
   if (file.encoding !== "base64") throw new GitHubIntegrationError("unavailable");
   return { fullName, path: file.path, htmlUrl: file.html_url, content: Buffer.from(file.content.replace(/\n/g, ""), "base64").toString("utf8").slice(0, 30_000) };
+}
+
+export async function getGitHubSourceSnapshotForAudit(
+  expectedSupabaseUserId: string,
+  fullName: string,
+) {
+  const context = await getMcpGitHubContext(expectedSupabaseUserId, fullName);
+  const repository = context.repositories.find(
+    (item) => item.full_name.toLowerCase() === fullName.toLowerCase(),
+  );
+  if (!repository) throw new GitHubIntegrationError("not_found");
+
+  const owner = repository.full_name.split("/")[0]!;
+  const name = repository.name;
+  const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+  const tree = await githubGet<{
+    truncated?: boolean;
+    tree: Array<{ path: string; type: string; sha: string; size?: number }>;
+  }>(
+    context.accessToken,
+    `${base}/git/trees/${encodeURIComponent(repository.default_branch)}?recursive=1`,
+    context.login,
+    { signal: AbortSignal.timeout(12_000) },
+  );
+
+  const sensitivePath = /(^|\/)(\.env(?!\.(example|sample|template)$)[^/]*|[^/]+\.(pem|key|p12|pfx|jks)|credentials?\.json|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|secrets?\.(json|ya?ml)|\.npmrc|\.pypirc|\.netrc|\.pgpass|[^/]*\.tfstate(?:\.backup)?|service-account\.json)$/i;
+  const excludedDirectory = /(^|\/)(node_modules|vendor|dist|build|\.next|coverage|\.git)(\/|$)/i;
+  const eligibleFile = /(^|\/)(readme(?:\.md)?|package\.json|requirements\.txt|pyproject\.toml|pipfile|go\.mod|cargo\.toml|pom\.xml|build\.gradle(?:\.kts)?|gemfile|composer\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|pdm\.lock|uv\.lock|pipfile\.lock|go\.sum|cargo\.lock|dockerfile|compose\.ya?ml|vercel\.json|procfile|next\.config\.[^/]+|\.env\.(?:example|sample|template)|[^/]+\.(?:c|cc|cpp|cs|css|go|h|html|java|js|jsx|mjs|cjs|kt|php|py|rb|rs|sh|sql|svelte|swift|tf|toml|ts|tsx|vue|xml|ya?ml))$/i;
+  const treeFiles = tree.tree.filter((item) => item.type === "blob");
+  const sensitiveFilesSkipped = treeFiles
+    .filter((item) => sensitivePath.test(item.path))
+    .map((item) => item.path)
+    .slice(0, 100);
+  const candidates = treeFiles
+    .filter((item) => !sensitivePath.test(item.path) && !excludedDirectory.test(item.path) && eligibleFile.test(item.path))
+    .sort((a, b) => {
+      const priority = (path: string) => /(^|\/)(package\.json|requirements\.txt|pyproject\.toml|go\.mod|cargo\.toml|readme(?:\.md)?|package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$/i.test(path) ? 0 : 1;
+      return priority(a.path) - priority(b.path) || a.path.localeCompare(b.path);
+    });
+
+  const selected = candidates.filter((item) => (item.size ?? 0) <= 128_000).slice(0, 80);
+  let totalBytes = 0;
+  const files: Array<{ path: string; content: string; size: number }> = [];
+  for (let index = 0; index < selected.length && totalBytes < 1_500_000; index += 5) {
+    const batch = selected.slice(index, index + 5);
+    const loaded = await Promise.allSettled(batch.map(async (item) => {
+      const blob = await githubGet<{ encoding: string; content: string }>(
+        context.accessToken,
+        `${base}/git/blobs/${encodeURIComponent(item.sha)}`,
+        context.login,
+        { signal: AbortSignal.timeout(8_000) },
+      );
+      if (blob.encoding !== "base64") return null;
+      const content = Buffer.from(blob.content.replace(/\n/g, ""), "base64").toString("utf8");
+      if (content.includes("\u0000")) return null;
+      return { path: item.path, content, size: item.size ?? Buffer.byteLength(content) };
+    }));
+    for (const result of loaded) {
+      if (result.status === "rejected") {
+        if (result.reason instanceof GitHubIntegrationError && result.reason.code === "not_found") continue;
+        throw result.reason;
+      }
+      if (!result.value) continue;
+      const remaining = 1_500_000 - totalBytes;
+      const bounded = result.value.content.slice(0, remaining);
+      files.push({ path: result.value.path, content: bounded, size: result.value.size });
+      totalBytes += Buffer.byteLength(bounded);
+    }
+  }
+
+  return {
+    fullName: repository.full_name,
+    description: repository.description,
+    visibility: repository.private ? "private" as const : "public" as const,
+    language: repository.language,
+    defaultBranch: repository.default_branch,
+    url: repository.html_url,
+    files,
+    repositoryFileCount: treeFiles.length,
+    truncated: Boolean(tree.truncated) || candidates.length > selected.length || totalBytes >= 1_500_000,
+    sensitiveFilesSkipped,
+  };
+}
+
+export async function getGitHubDependabotAlertsForAudit(
+  expectedSupabaseUserId: string,
+  fullName: string,
+) {
+  const context = await getMcpGitHubContext(expectedSupabaseUserId, fullName);
+  const [owner, name] = fullName.split("/");
+  type DependabotAlert = {
+    number: number;
+    html_url: string;
+    created_at: string;
+    security_advisory: {
+      ghsa_id: string;
+      summary: string;
+      severity: string;
+    };
+    security_vulnerability: {
+      package: { name: string; ecosystem: string };
+      vulnerable_version_range: string;
+      first_patched_version: { identifier: string } | null;
+    };
+    dependency: { manifest_path: string };
+  };
+  const alerts = await githubGet<DependabotAlert[]>(
+    context.accessToken,
+    `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(name!)}/dependabot/alerts?state=open&per_page=100`,
+    context.login,
+    { signal: AbortSignal.timeout(10_000) },
+  );
+  return {
+    alerts: alerts.map((alert) => ({
+      id: alert.security_advisory.ghsa_id,
+      summary: alert.security_advisory.summary,
+      severity: alert.security_advisory.severity,
+      packageName: alert.security_vulnerability.package.name,
+      versionRange: alert.security_vulnerability.vulnerable_version_range,
+      fixedVersion: alert.security_vulnerability.first_patched_version?.identifier ?? null,
+      manifestPath: alert.dependency.manifest_path,
+      url: alert.html_url,
+    })),
+    truncated: alerts.length >= 100,
+  };
 }
 export async function getGitHubRepositoryForMcp(
   expectedSupabaseUserId: string,

@@ -1,10 +1,14 @@
 import { NextResponse } from "next/server";
-import { getAuthenticatedPrismaUser } from "@/lib/auth";
+import { getAuthenticatedPrismaUserSafe } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { createProjectSchema, projectRelations } from "@/lib/project-validation";
 
 export async function GET() {
-  const currentUser = await getAuthenticatedPrismaUser();
+  const auth = await getAuthenticatedPrismaUserSafe();
+  if (auth.unavailable) {
+    return NextResponse.json({ error: "Authentication service temporarily unavailable. Please retry." }, { status: 503 });
+  }
+  const currentUser = auth.user;
   if (!currentUser) {
     return NextResponse.json({ error: "Authentication required" }, { status: 401 });
   }
@@ -29,7 +33,11 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
-  const currentUser = await getAuthenticatedPrismaUser();
+  const auth = await getAuthenticatedPrismaUserSafe();
+  if (auth.unavailable) {
+    return NextResponse.json({ error: "Authentication service temporarily unavailable. Please retry." }, { status: 503 });
+  }
+  const currentUser = auth.user;
   if (!currentUser) {
     return NextResponse.json({ error: "Authentication required" }, { status: 401 });
   }

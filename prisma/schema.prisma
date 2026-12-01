@@ -93,6 +93,11 @@ model Project {
   name                     String
   description              String?
   status                   String   @default("ACTIVE")
+  isPublic                 Boolean  @default(false)
+  publicSlug               String?  @unique
+  publicTechnologies       String[] @default([])
+  showPublicOwner          Boolean  @default(false)
+  shareGithubRepository    Boolean  @default(false)
   githubRepositoryFullName String?
   githubAccountLogin       String?
   createdAt                DateTime @default(now())

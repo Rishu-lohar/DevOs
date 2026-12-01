@@ -123,13 +123,13 @@ export default function DashboardPage() {
       id: "active-projects",
       label: "Active projects",
       value: dashboardData ? String(dashboardData.data.stats.activeProjects) : "—",
-      hint: "DevHub workspace",
+      hint: "DevOS workspace",
     },
     {
       id: "tasks-completed",
       label: "Tasks completed",
       value: dashboardData ? String(taskCounts.done) : "—",
-      hint: "DevHub workspace",
+      hint: "DevOS workspace",
     },
     {
       id: "contributions",
@@ -169,9 +169,11 @@ export default function DashboardPage() {
             <Button variant="secondary" size="sm" data-testid="dashboard-range">
               This week
             </Button>
-            <Button variant="primary" size="sm" data-testid="dashboard-new-project">
+            <Button asChild variant="primary" size="sm" data-testid="dashboard-new-project">
+              <Link href="/workspace?newProject=1">
               <Plus className="h-3 w-3" />
               New project
+              </Link>
             </Button>
           </>
         }
@@ -231,7 +233,7 @@ export default function DashboardPage() {
           <Card>
             <div className="border-b border-border px-4 py-2.5">
               <p className="text-[13px] font-medium text-text-primary">Task summary</p>
-              <p className="text-[11px] text-text-muted">DevHub task statuses</p>
+              <p className="text-[11px] text-text-muted">DevOS task statuses</p>
             </div>
             <div className="p-4">
               {dashboardData && hasTasks ? (
@@ -303,7 +305,7 @@ export default function DashboardPage() {
               {dashboardData && dashboardProjects.length === 0 && (
                 <EmptyState
                   title="No projects yet"
-                  description="Projects you create in DevHub will appear here."
+                  description="Projects you create in DevOS will appear here."
                 />
               )}
               {!dashboardData && dashboardError && (

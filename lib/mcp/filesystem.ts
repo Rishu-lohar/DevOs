@@ -39,8 +39,10 @@ function requireContainedPath(root: string, candidate: string) {
 }
 
 async function getProjectRoot(projectId: string) {
-  const configuredRoot = process.env.DEVHUB_MCP_FILESYSTEM_ROOT;
-  const mappingsValue = process.env.DEVHUB_MCP_PROJECT_PATHS;
+  const configuredRoot =
+    process.env.DEVOS_MCP_FILESYSTEM_ROOT || process.env.DEVHUB_MCP_FILESYSTEM_ROOT;
+  const mappingsValue =
+    process.env.DEVOS_MCP_PROJECT_PATHS || process.env.DEVHUB_MCP_PROJECT_PATHS;
   if (!configuredRoot || !mappingsValue) {
     throw new ProjectFilesystemError(
       "not_configured",

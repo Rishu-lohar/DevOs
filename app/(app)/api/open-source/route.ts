@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getAuthenticatedPrismaUser } from "@/lib/auth";
+import { getAuthenticatedPrismaUserSafe } from "@/lib/auth";
+import { getAiAgentHeaders } from "@/lib/ai-agent-auth";
+import { getAiBackendUrl } from "@/lib/ai-agent-config";
+import { db } from "@/lib/db";
 import { getOptionalGitHubAccessToken } from "@/lib/github";
 
 export const runtime = "nodejs";
@@ -10,7 +13,7 @@ const GITHUB_API = "https://api.github.com";
 const GITHUB_CACHE_TTL_MS = 60_000;
 const GITHUB_CACHE_MAX_ENTRIES = 200;
 const INVALID_TOKEN_TTL_MS = 60_000;
-const AI_BACKEND_URL = process.env.DevHub_AI_BACKEND_URL || "http://127.0.0.1:8001";
+const AI_BACKEND_URL = getAiBackendUrl();
 const REPOSITORY_NAME_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const searchSchema = z.object({
   query: z.string().trim().max(100).default(""),
@@ -156,7 +159,7 @@ async function githubJson<T>(
       headers: {
         Accept: "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "DevHub-Open-Source",
+        "User-Agent": "DevOS-Open-Source",
         ...(context.accessToken
           ? { Authorization: `Bearer ${context.accessToken}` }
           : {}),
@@ -363,9 +366,17 @@ function sourceError(error: unknown) {
 
 async function authenticate() {
   try {
-    const user = await getAuthenticatedPrismaUser();
-    return user
-      ? { user }
+    const auth = await getAuthenticatedPrismaUserSafe();
+    if (auth.unavailable) {
+      return {
+        response: NextResponse.json(
+          { error: "Authentication could not be verified" },
+          { status: 503 },
+        ),
+      };
+    }
+    return auth.user
+      ? { user: auth.user }
       : {
           response: NextResponse.json(
             { error: "Authentication required" },
@@ -381,6 +392,202 @@ async function authenticate() {
       ),
     };
   }
+}
+
+type UserStackContext = {
+  primaryLanguage: string | null;
+  languages: string[];
+  topics: string[];
+  stackTags: string[];
+  projectSummaries: string[];
+  inspectedRepos: string[];
+};
+
+const KNOWN_STACK_TOKENS = [
+  "nextjs", "next", "react", "typescript", "javascript", "nodejs", "node",
+  "tailwindcss", "tailwind", "prisma", "postgres", "postgresql", "supabase",
+  "express", "nestjs", "fastapi", "django", "flask", "python", "golang", "go",
+  "rust", "docker", "kubernetes", "graphql", "trpc", "vite", "vue", "svelte",
+  "angular", "redux", "zustand", "recharts", "vitest", "jest", "playwright",
+];
+
+function extractTokensFromText(text: string): string[] {
+  const lower = text.toLowerCase();
+  return KNOWN_STACK_TOKENS.filter((tok) => new RegExp(`\\b${tok}\\b`, "i").test(lower));
+}
+
+async function buildUserStackContext(
+  userId: string,
+  context: GitHubRequestContext,
+): Promise<UserStackContext> {
+  const [userRecord, projects] = await Promise.all([
+    db.user.findUnique({ where: { id: userId }, select: { skills: true } }),
+    db.project.findMany({
+      where: {
+        OR: [{ userId }, { members: { some: { userId } } }],
+      },
+      select: { name: true, description: true, githubRepositoryFullName: true },
+      orderBy: { createdAt: "desc" },
+      take: 6,
+    }),
+  ]);
+
+  const langCounts = new Map<string, number>();
+  const topicSet = new Set<string>();
+  const tagSet = new Set<string>();
+  const inspectedRepos: string[] = [];
+  const projectSummaries: string[] = [];
+
+  for (const skill of userRecord?.skills ?? []) {
+    const clean = skill.trim().toLowerCase();
+    if (clean) tagSet.add(clean);
+  }
+
+  for (const p of projects) {
+    const summary = p.description ? `${p.name}: ${p.description}` : p.name;
+    projectSummaries.push(summary.slice(0, 180));
+    for (const tok of extractTokensFromText(summary)) tagSet.add(tok);
+  }
+
+  const repoNames = [
+    ...new Set(
+      projects
+        .map((p) => p.githubRepositoryFullName)
+        .filter((name): name is string => Boolean(name && isRepositoryName(name))),
+    ),
+  ];
+
+  // If no project has a linked GitHub repo yet, inspect user's recently pushed GitHub repos
+  if (repoNames.length === 0 && context.accessToken) {
+    try {
+      const userRepos = await githubJson<GitHubRepositoryResponse[]>(
+        "/user/repos?sort=pushed&per_page=3",
+        context,
+      );
+      for (const r of userRepos) {
+        if (r.full_name && isRepositoryName(r.full_name)) repoNames.push(r.full_name);
+      }
+    } catch {
+      // Best-effort only
+    }
+  }
+
+  for (const fullName of repoNames.slice(0, 3)) {
+    const [owner, name] = fullName.split("/");
+    const base = `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(name!)}`;
+    try {
+      const repo = await githubJson<GitHubRepositoryResponse>(base, context);
+      inspectedRepos.push(repo.full_name);
+      if (repo.language) {
+        langCounts.set(repo.language, (langCounts.get(repo.language) ?? 0) + 100_000);
+      }
+      for (const t of repo.topics ?? []) topicSet.add(t.toLowerCase());
+      if (repo.description) {
+        for (const tok of extractTokensFromText(repo.description)) tagSet.add(tok);
+      }
+
+      // Inspect languages breakdown (best-effort)
+      try {
+        const langs = await githubJson<Record<string, number>>(`${base}/languages`, context);
+        for (const [lang, bytes] of Object.entries(langs)) {
+          langCounts.set(lang, (langCounts.get(lang) ?? 0) + bytes);
+        }
+      } catch {
+        // Ignore
+      }
+
+      // Inspect package.json dependencies (best-effort)
+      try {
+        const pkgFile = await githubJson<{ content?: string; encoding?: string }>(
+          `${base}/contents/package.json`,
+          context,
+        );
+        if (pkgFile.content && pkgFile.encoding === "base64") {
+          const decoded = Buffer.from(pkgFile.content, "base64").toString("utf8");
+          const pkg = JSON.parse(decoded) as {
+            dependencies?: Record<string, string>;
+            devDependencies?: Record<string, string>;
+          };
+          const deps = [
+            ...Object.keys(pkg.dependencies ?? {}),
+            ...Object.keys(pkg.devDependencies ?? {}),
+          ];
+          for (const dep of deps) {
+            const normalized = dep.replace(/^@/, "").split("/")[0]!.toLowerCase();
+            if (KNOWN_STACK_TOKENS.includes(normalized)) tagSet.add(normalized);
+            if (dep === "next") tagSet.add("nextjs");
+          }
+        }
+      } catch {
+        // Not a Node/package.json repo or unavailable
+      }
+    } catch {
+      // Ignore inaccessible repo
+    }
+  }
+
+  const languages = [...langCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([lang]) => lang);
+
+  return {
+    primaryLanguage: languages[0] ?? null,
+    languages: languages.slice(0, 5),
+    topics: [...topicSet].slice(0, 10),
+    stackTags: [...tagSet].slice(0, 15),
+    projectSummaries: projectSummaries.slice(0, 4),
+    inspectedRepos,
+  };
+}
+
+function scoreRepositoryRelevance(
+  repo: ReturnType<typeof mapRepository>,
+  stack: UserStackContext,
+  goal: string,
+) {
+  let score = 0;
+  const matchedSignals: string[] = [];
+
+  // 1. Primary & secondary language match
+  if (repo.language) {
+    if (stack.primaryLanguage && repo.language.toLowerCase() === stack.primaryLanguage.toLowerCase()) {
+      score += 35;
+      matchedSignals.push(`language ${repo.language}`);
+    } else if (stack.languages.some((l) => l.toLowerCase() === repo.language!.toLowerCase())) {
+      score += 20;
+      matchedSignals.push(`language ${repo.language}`);
+    }
+  }
+
+  const repoText = `${repo.fullName} ${repo.description ?? ""} ${repo.topics.join(" ")}`.toLowerCase();
+
+  // 2. Tech stack / dependencies match
+  const matchedTags = stack.stackTags.filter((tag) => repoText.includes(tag));
+  if (matchedTags.length > 0) {
+    score += Math.min(30, matchedTags.length * 10);
+    matchedSignals.push(`stack ${matchedTags.slice(0, 3).join(", ")}`);
+  }
+
+  // 3. GitHub topics overlap
+  const matchedTopics = repo.topics.filter((t) =>
+    stack.topics.includes(t.toLowerCase()) || stack.stackTags.includes(t.toLowerCase()),
+  );
+  if (matchedTopics.length > 0) {
+    score += Math.min(20, matchedTopics.length * 8);
+  }
+
+  // 4. Goal / project description keyword similarity
+  const goalWords = goal
+    .toLowerCase()
+    .split(/[^a-z0-9+#.-]+/)
+    .filter((w) => w.length >= 3);
+  const goalHits = goalWords.filter((w) => repoText.includes(w)).length;
+  score += Math.min(15, goalHits * 5);
+
+  // 5. Popularity tie-breaker
+  score += Math.min(5, Math.log10(Math.max(10, repo.stars)));
+
+  return { score, matchedSignals };
 }
 
 export async function GET(request: Request) {
@@ -471,11 +678,12 @@ export async function POST(request: Request) {
   }
 
   let search: Awaited<ReturnType<typeof searchRepositories>>;
+  const githubContext: GitHubRequestContext = {
+    userId: auth.user.id,
+    accessToken: await getOptionalGitHubAccessToken(auth.user.supabaseId),
+  };
   try {
-    search = await searchRepositories(parsed.data, {
-      userId: auth.user.id,
-      accessToken: await getOptionalGitHubAccessToken(auth.user.supabaseId),
-    });
+    search = await searchRepositories(parsed.data, githubContext);
   } catch (error) {
     return sourceError(error);
   }
@@ -483,18 +691,43 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "no_matching_repositories" }, { status: 404 });
   }
 
+  let stack: UserStackContext;
+  try {
+    stack = await buildUserStackContext(auth.user.id, githubContext);
+  } catch {
+    return NextResponse.json({ error: "user_stack_unavailable" }, { status: 503 });
+  }
+  const rankedRepositories = search.repositories
+    .map((repository) => ({
+      repository,
+      ...scoreRepositoryRelevance(repository, stack, parsed.data.goal),
+    }))
+    .sort((a, b) => b.score - a.score);
   let response: Response;
   try {
     response = await fetch(`${AI_BACKEND_URL}/chat`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: getAiAgentHeaders(),
       body: JSON.stringify({
         message:
           `Recommend up to three repositories for this goal: ${parsed.data.goal}. ` +
           "Return only this JSON shape: {\"recommendations\":[{\"fullName\":\"exact candidate fullName\",\"reason\":\"short reason\"}]}. " +
           "The recommendations array must contain objects, never strings. Each fullName must exactly match a candidate. " +
-          "Ground reasons only in candidate data. Do not invent repositories, user skills, activity, or metadata.",
-        context: JSON.stringify({ repositories: search.repositories.slice(0, 12) }),
+          "Ground reasons only in candidate data and the supplied user stack. Prefer candidates with stronger language, dependency, or topic matches. Do not invent repositories, user skills, activity, or metadata.",
+        context: JSON.stringify({
+          userStack: {
+            primaryLanguage: stack.primaryLanguage,
+            languages: stack.languages,
+            topics: stack.topics,
+            technologies: stack.stackTags,
+            inspectedRepositories: stack.inspectedRepos,
+          },
+          repositories: rankedRepositories.slice(0, 12).map(({ repository, score, matchedSignals }) => ({
+            ...repository,
+            stackRelevanceScore: score,
+            matchedSignals,
+          })),
+        }),
         response_format: "json",
       }),
       cache: "no-store",
@@ -535,12 +768,13 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "invalid_ai_recommendations" }, { status: 502 });
   }
   const candidates = new Map(
-    search.repositories.map((repository) => [repository.fullName, repository]),
+    rankedRepositories.map((entry) => [entry.repository.fullName, entry]),
   );
   const seen = new Set<string>();
   const selected = recommendations.data.recommendations.flatMap((recommendation) => {
-    const repository = candidates.get(recommendation.fullName);
-    if (!repository || seen.has(repository.fullName)) return [];
+    const candidate = candidates.get(recommendation.fullName);
+    if (!candidate || seen.has(candidate.repository.fullName)) return [];
+    const { repository, matchedSignals, score } = candidate;
     seen.add(repository.fullName);
     const metadata = [
       repository.language ? `language ${repository.language}` : null,
@@ -550,7 +784,12 @@ export async function POST(request: Request) {
     ].filter(Boolean);
     return [{
       repository,
-      reason: `Selected by local Ollama/Qwen3 for your goal. GitHub metadata: ${metadata.join("; ")}.`,
+      reason: [
+        recommendation.reason,
+        matchedSignals.length ? `Stack match: ${matchedSignals.join("; ")}.` : "No direct language or stack match was found; selected for goal relevance.",
+        `GitHub metadata: ${metadata.join("; ")}.`,
+      ].join(" "),
+      relevanceScore: score,
     }];
   });
   if (!selected.length) {

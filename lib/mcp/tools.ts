@@ -47,11 +47,11 @@ function safeToolError(error: unknown) {
   if (error instanceof GitHubIntegrationError) {
     switch (error.code) {
       case "unauthenticated":
-        return "GitHub tools require a DevHub session cookie; connect GitHub in DevHub settings.";
+        return "GitHub tools require a DevOS session cookie; connect GitHub in DevOS settings.";
       case "identity_mismatch":
-        return "The GitHub session does not match the authenticated DevHub user.";
+        return "The GitHub session does not match the authenticated DevOS user.";
       case "not_connected":
-        return "Connect a GitHub account in DevHub settings before using GitHub tools.";
+        return "Connect a GitHub account in DevOS settings before using GitHub tools.";
       case "missing_token":
         return "The GitHub connection needs to be renewed.";
       case "scope":
@@ -89,9 +89,9 @@ async function executeReadTool(
   }
 }
 
-export function createDevHubMcpServer(userId: string, supabaseUserId: string) {
+export function createDevOSMcpServer(userId: string, supabaseUserId: string) {
   const server = new McpServer({
-    name: "devhub-readonly-tools",
+    name: "devos-readonly-tools",
     version: "1.0.0",
   });
   const readOnlyAnnotations = {

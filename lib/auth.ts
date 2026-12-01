@@ -13,6 +13,16 @@ export function isMissingAuthSession(error: unknown) {
   return error instanceof Error && error.name === "AuthSessionMissingError";
 }
 
+export function isRetryableAuthError(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  return (
+    error.name === "AuthRetryableFetchError" ||
+    /AuthRetryableFetchError|fetch failed|ETIMEDOUT|ECONNRESET|ENOTFOUND/i.test(
+      `${error.name} ${error.message}`,
+    )
+  );
+}
+
 function metadataString(user: User, ...keys: string[]) {
   for (const key of keys) {
     const value = user.user_metadata[key];
@@ -59,4 +69,17 @@ export async function getAuthenticatedPrismaUserById() {
   return prisma.user.findUnique({
     where: { id: currentUser.id },
   });
+}
+
+export async function getAuthenticatedPrismaUserSafe() {
+  try {
+    const user = await getAuthenticatedPrismaUser();
+    return { user, unavailable: false as const };
+  } catch (error) {
+    if (isRetryableAuthError(error)) {
+      console.warn("Supabase auth unavailable:", error instanceof Error ? error.name : "UnknownError");
+      return { user: null, unavailable: true as const };
+    }
+    throw error;
+  }
 }

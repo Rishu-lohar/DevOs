@@ -64,7 +64,7 @@ export async function POST(request: Request, { params }: RouteContext) {
     try {
       appBaseUrl = getAppBaseUrl(request.url);
     } catch {
-      return NextResponse.json({ error: "Set DEVHUB_APP_URL to a trusted HTTPS origin before sending invitations" }, { status: 503 });
+      return NextResponse.json({ error: "Set DEVOS_APP_URL to a trusted HTTPS origin before sending invitations" }, { status: 503 });
     }
 
     const token = randomBytes(32).toString("base64url");
@@ -83,7 +83,7 @@ export async function POST(request: Request, { params }: RouteContext) {
       link.searchParams.set("token", token);
       await sendBrevoEmail({
         to: updated.email,
-        subject: `Invitation to join ${updated.project.name} on DevHub`,
+    subject: `Invitation to join ${updated.project.name} on DevOS`,
         htmlContent: `<p>You have been invited to join <strong>${escapeHtml(updated.project.name)}</strong> as a ${escapeHtml(updated.role.toLowerCase())}.</p><p><a href="${escapeHtml(link.toString())}">Accept or reject this invitation</a></p><p>This link expires in 7 days and can be used once.</p>`,
         textContent: `You have been invited to join ${updated.project.name} as a ${updated.role.toLowerCase()}. Accept or reject: ${link.toString()}. This link expires in 7 days.`,
       });

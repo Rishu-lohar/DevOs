@@ -1,6 +1,30 @@
 import * as React from "react";
 import { cn } from "@/lib/utils";
 
+function AvatarImage({
+  src,
+  name,
+  fallback,
+}: {
+  src: string;
+  name: string;
+  fallback: string;
+}) {
+  const [failed, setFailed] = React.useState(false);
+
+  if (failed) return fallback;
+
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={src}
+      alt={name}
+      className="h-full w-full object-cover"
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
 export function Avatar({
   name,
   src,
@@ -37,8 +61,7 @@ export function Avatar({
       {...props}
     >
       {src ? (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img src={src} alt={name} className="h-full w-full object-cover" />
+        <AvatarImage key={src} src={src} name={name} fallback={chars} />
       ) : (
         chars
       )}

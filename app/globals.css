@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 /* ============================================================
-   DevHub — SEMANTIC DESIGN TOKENS (single source of truth)
+   DevOS — SEMANTIC DESIGN TOKENS (single source of truth)
    Mirrors lib/design-tokens.ts. Components consume ONLY these.
    ============================================================ */
 

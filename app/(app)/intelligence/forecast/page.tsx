@@ -10,9 +10,7 @@ import { StatCard } from "@/components/domain/primitives";
 import {
   ProjectSelector,
   useProjectSelector,
-  isDemoProjectId,
 } from "@/components/intelligence/project-selector";
-import { runDemoIntelligence } from "@/lib/intelligence/demo";
 import { apiRequest } from "@/lib/client-api";
 import {
   AreaChart,
@@ -81,23 +79,6 @@ type ProjectsResponse = {
   data: { projects: Project[] };
 };
 
-function serializeDemoForecast(
-  raw: ReturnType<typeof runDemoIntelligence>["forecast"],
-  isScenario = false,
-): ForecastData {
-  return {
-    ...raw,
-    p50: raw.p50 ? raw.p50.toISOString() : null,
-    p80: raw.p80 ? raw.p80.toISOString() : null,
-    p90: raw.p90 ? raw.p90.toISOString() : null,
-    milestoneRisks: raw.milestoneRisks.map((m) => ({
-      ...m,
-      dueDate: m.dueDate ? m.dueDate.toISOString() : null,
-    })),
-    isScenario,
-  };
-}
-
 function formatDate(isoOrNull: string | null): string {
   if (!isoOrNull) return "—";
   return new Date(isoOrNull).toLocaleDateString("en-US", {
@@ -139,7 +120,7 @@ function ForecastContent() {
       });
   }, []);
 
-  const { selectedId, select, projects: allProjects, isDemo } = useProjectSelector(projects);
+  const { selectedId, select, projects: allProjects } = useProjectSelector(projects, { includeDemo: false });
 
   const load = React.useCallback(
     async (projectId: string, opts?: { deadline?: string; hoursPerDay?: string; scenario?: boolean }) => {
@@ -150,16 +131,6 @@ function ForecastContent() {
       setActiveScenario(isScen);
 
       try {
-        if (isDemoProjectId(projectId)) {
-          const parsedDeadline = opts?.deadline
-            ? new Date(`${opts.deadline}T00:00:00.000Z`)
-            : undefined;
-          const hrs = opts?.hoursPerDay ? Number(opts.hoursPerDay) : undefined;
-          const demo = runDemoIntelligence(parsedDeadline, hrs);
-          setForecast(serializeDemoForecast(demo.forecast, isScen));
-          return;
-        }
-
         const params = new URLSearchParams();
         if (opts?.hoursPerDay) params.set("hoursPerDay", opts.hoursPerDay);
         if (isScen) params.set("scenario", "1");
@@ -234,24 +205,10 @@ function ForecastContent() {
       />
 
       <PageBody className="space-y-4">
-        {(isDemo || activeScenario) && (
+        {activeScenario && (
           <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface px-4 py-2 text-[12px]">
-            {isDemo && (
-              <>
-                <Badge variant="warning">Demo</Badge>
-                <span className="text-text-secondary">
-                  Showing sample project data computed by the Intelligence Engine.
-                </span>
-              </>
-            )}
-            {activeScenario && (
-              <>
-                <Badge variant="accent">Scenario</Badge>
-                <span className="text-text-secondary">
-                  What-If simulation active (not saved to project).
-                </span>
-              </>
-            )}
+            <Badge variant="accent">Scenario</Badge>
+            <span className="text-text-secondary">What-If simulation active (not saved to project).</span>
           </div>
         )}
 
@@ -299,8 +256,9 @@ function ForecastContent() {
               No forecast data
             </p>
             <p className="mt-1 text-[12px] text-text-muted">
-              Select a project or Demo mode to view delivery forecasts.
+              {selectedId ? "Select a project to view its delivery forecast." : "No projects are available yet. Create a project in AI Workspace to use delivery forecasting."}
             </p>
+            {!selectedId && <a className="mt-3 inline-block text-[12px] text-accent hover:underline" href="/workspace?newProject=1">Create a project in AI Workspace</a>}
           </div>
         )}
 

@@ -3,7 +3,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Bell, Menu, Moon, Search, Sun } from "lucide-react";
+import { Bell, LoaderCircle, Menu, Moon, Search, Sun, X } from "lucide-react";
 import { useTheme } from "@/components/providers/theme-provider";
 import type { AuthenticatedProfile } from "@/lib/auth";
 import { Avatar } from "@/components/ui/avatar";
@@ -27,6 +27,9 @@ type AppNotification = {
   createdAt: string;
 };
 
+type SearchProject = { id: string; name: string; description: string | null };
+type SearchTask = { id: string; title: string; projectId: string | null; project?: { name?: string | null } | null };
+
 export function Navbar({
   onMenuClick,
   profile,
@@ -40,6 +43,11 @@ export function Navbar({
   const [unread, setUnread] = React.useState(0);
   const [logoutPending, setLogoutPending] = React.useState(false);
   const [logoutError, setLogoutError] = React.useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = React.useState("");
+  const [searchOpen, setSearchOpen] = React.useState(false);
+  const [searchLoading, setSearchLoading] = React.useState(false);
+  const [searchError, setSearchError] = React.useState("");
+  const [searchResults, setSearchResults] = React.useState<{ projects: SearchProject[]; tasks: SearchTask[] }>({ projects: [], tasks: [] });
 
   const refreshNotifications = React.useCallback(async () => {
     try {
@@ -51,6 +59,45 @@ export function Navbar({
     } catch (error) {
       console.error("Unable to load notifications", error);
     }
+  }, []);
+
+  React.useEffect(() => {
+    const query = searchQuery.trim();
+    if (!query) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      setSearchLoading(true);
+      setSearchError("");
+      Promise.all([
+        apiRequest<SearchProject[]>("/api/projects", { cache: "no-store" }),
+        apiRequest<SearchTask[]>("/api/tasks", { cache: "no-store" }),
+      ]).then(([projects, tasks]) => {
+        if (!active) return;
+        const normalized = query.toLocaleLowerCase();
+        setSearchResults({
+          projects: projects.filter((project) => `${project.name} ${project.description ?? ""}`.toLocaleLowerCase().includes(normalized)).slice(0, 6),
+          tasks: tasks.filter((task) => task.title.toLocaleLowerCase().includes(normalized)).slice(0, 8),
+        });
+      }).catch((cause: unknown) => {
+        if (active) setSearchError(cause instanceof Error ? cause.message : "Search is unavailable. Please try again.");
+      }).finally(() => {
+        if (active) setSearchLoading(false);
+      });
+    }, 180);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [searchQuery]);
+
+  React.useEffect(() => {
+    function closeSearch(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        document.querySelector<HTMLInputElement>("[data-testid='navbar-search']")?.focus();
+        setSearchOpen(true);
+      }
+      if (event.key === "Escape") setSearchOpen(false);
+    }
+    window.addEventListener("keydown", closeSearch);
+    return () => window.removeEventListener("keydown", closeSearch);
   }, []);
 
   React.useEffect(() => {
@@ -144,12 +191,44 @@ export function Navbar({
         <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-text-muted" />
         <input
           data-testid="navbar-search"
-          placeholder="Search projects, tasks, repositories…"
+          value={searchQuery}
+          onChange={(event) => {
+            const value = event.target.value;
+            setSearchQuery(value);
+            setSearchOpen(true);
+            if (!value.trim()) {
+              setSearchResults({ projects: [], tasks: [] });
+              setSearchLoading(false);
+              setSearchError("");
+            }
+          }}
+          onFocus={() => setSearchOpen(true)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && searchResults.projects.length) router.push(`/projects/${searchResults.projects[0]!.id}`);
+            else if (event.key === "Enter" && searchResults.tasks[0]?.projectId) router.push(`/projects/${searchResults.tasks[0]!.projectId}#task-${searchResults.tasks[0]!.id}`);
+          }}
+          placeholder="Search projects and tasks…"
+          role="combobox"
+          aria-expanded={searchOpen}
+          aria-controls="navbar-search-results"
           className="h-7 w-full rounded-md border border-border bg-surface pl-8 pr-12 text-[12px] text-text-primary outline-none transition-colors duration-[140ms] placeholder:text-text-muted hover:border-border-strong focus:border-accent"
         />
         <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded border border-border bg-surface-hover px-1 font-mono text-[10px] text-text-muted">
           ⌘K
         </kbd>
+        {searchOpen && searchQuery.trim() && (
+          <div id="navbar-search-results" role="region" aria-label="Search results" className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 max-h-[min(70vh,420px)] overflow-y-auto rounded-lg border border-border bg-card p-1 shadow-xl">
+            <div className="flex items-center justify-between px-2 py-1.5 text-[10px] text-text-muted">
+              <span>Search results</span>
+              <button type="button" onClick={() => { setSearchQuery(""); setSearchOpen(false); }} aria-label="Clear search"><X className="h-3 w-3" /></button>
+            </div>
+            {searchLoading && <p role="status" className="flex items-center gap-2 px-2 py-3 text-[11px] text-text-muted"><LoaderCircle className="h-3 w-3 animate-spin" />Searching your workspace…</p>}
+            {searchError && <p role="alert" className="px-2 py-3 text-[11px] text-danger">{searchError}</p>}
+            {!searchLoading && !searchError && searchResults.projects.length === 0 && searchResults.tasks.length === 0 && <p className="px-2 py-3 text-[11px] text-text-muted">No projects or tasks match “{searchQuery.trim()}”.</p>}
+            {searchResults.projects.length > 0 && <div className="px-1 pb-1"><p className="px-1.5 py-1 text-[9px] font-medium uppercase tracking-wide text-text-muted">Projects</p>{searchResults.projects.map((project) => <button type="button" key={project.id} onClick={() => { setSearchOpen(false); router.push(`/projects/${project.id}`); }} className="block w-full rounded px-1.5 py-1.5 text-left hover:bg-surface-hover"><span className="block truncate text-[11px] font-medium text-text-primary">{project.name}</span><span className="block truncate text-[10px] text-text-muted">{project.description || "Project"}</span></button>)}</div>}
+            {searchResults.tasks.length > 0 && <div className="px-1 pb-1"><p className="px-1.5 py-1 text-[9px] font-medium uppercase tracking-wide text-text-muted">Tasks</p>{searchResults.tasks.map((task) => <button type="button" key={task.id} disabled={!task.projectId} onClick={() => { setSearchOpen(false); if (task.projectId) router.push(`/projects/${task.projectId}#task-${task.id}`); }} className="block w-full rounded px-1.5 py-1.5 text-left hover:bg-surface-hover disabled:opacity-50"><span className="block truncate text-[11px] font-medium text-text-primary">{task.title}</span><span className="block truncate text-[10px] text-text-muted">{task.project?.name || "Project task"}</span></button>)}</div>}
+          </div>
+        )}
       </div>
 
       <div className="flex flex-1 items-center justify-end gap-1">

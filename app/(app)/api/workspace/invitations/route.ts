@@ -29,7 +29,7 @@ async function deliverInvitation(
 
   await sendBrevoEmail({
     to: invitation.email,
-    subject: `Invitation to join ${invitation.project.name} on DevHub`,
+    subject: `Invitation to join ${invitation.project.name} on DevOS`,
     htmlContent: `<p>You have been invited to join <strong>${safeProject}</strong> as a ${safeRole}.</p><p><a href="${safeLink}">Accept or reject this invitation</a></p><p>This link expires in 7 days and can be used once.</p>`,
     textContent: `You have been invited to join ${invitation.project.name} as a ${invitation.role.toLowerCase()}. Accept or reject: ${link.toString()}. This link expires in 7 days.`,
   });
@@ -106,7 +106,7 @@ export async function POST(request: Request) {
   try {
     appBaseUrl = getAppBaseUrl(request.url);
   } catch {
-    return NextResponse.json({ error: "Set DEVHUB_APP_URL to a trusted HTTPS origin before sending invitations" }, { status: 503 });
+    return NextResponse.json({ error: "Set DEVOS_APP_URL to a trusted HTTPS origin before sending invitations" }, { status: 503 });
   }
 
   try {

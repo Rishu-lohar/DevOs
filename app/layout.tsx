@@ -3,9 +3,9 @@ import { ThemeProvider } from "@/components/providers/theme-provider";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "DevHub — Build Better. Together. Grow Faster.",
+  title: "DevOS — AI-Powered Developer Operating System",
   description:
-    "An intelligent developer operating system to plan projects, collaborate with teams, analyse repositories and learn industry practices.",
+    "DevOS is an AI-powered developer operating system to plan projects, collaborate with teams, analyse repositories and learn industry practices.",
 };
 
 export default function RootLayout({

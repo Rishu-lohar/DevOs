@@ -1,7 +1,9 @@
 "use client";
 
 import * as React from "react";
-import { LayoutGrid, List, Pencil, Plus, Trash2 } from "lucide-react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { ArrowRight, LayoutGrid, List, Pencil, Plus, Trash2 } from "lucide-react";
 import { PageBody, PageHeader } from "@/components/layout/page";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -36,12 +38,6 @@ type ProjectRecord = {
 };
 
 type ProjectView = Project & { userId: string };
-type UserOption = { id: string; name: string };
-
-type DashboardUsersResponse = {
-  data: { users: UserOption[] };
-};
-
 function toProjectView(record: ProjectRecord): ProjectView {
   const totalTasks = record.tasks.length;
   const doneTasks = record.tasks.filter((task) => task.status === "DONE").length;
@@ -65,11 +61,11 @@ function toProjectView(record: ProjectRecord): ProjectView {
 }
 
 export default function ProjectsPage() {
+  const router = useRouter();
   const [query, setQuery] = React.useState("");
   const [health, setHealth] = React.useState("all");
   const [view, setView] = React.useState<"grid" | "list">("grid");
   const [projects, setProjects] = React.useState<ProjectView[]>([]);
-  const [users, setUsers] = React.useState<UserOption[]>([]);
   const [error, setError] = React.useState("");
   const [editorError, setEditorError] = React.useState("");
   const [editorOpen, setEditorOpen] = React.useState(false);
@@ -77,12 +73,8 @@ export default function ProjectsPage() {
 
   const loadData = React.useCallback(async () => {
     try {
-      const [projectRecords, dashboard] = await Promise.all([
-        apiRequest<ProjectRecord[]>("/api/projects"),
-        apiRequest<DashboardUsersResponse>("/api/dashboard"),
-      ]);
+      const projectRecords = await apiRequest<ProjectRecord[]>("/api/projects");
       setProjects(projectRecords.map(toProjectView));
-      setUsers(dashboard.data.users);
       setError("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Failed to load projects");
@@ -90,13 +82,9 @@ export default function ProjectsPage() {
   }, []);
 
   React.useEffect(() => {
-    Promise.all([
-      apiRequest<ProjectRecord[]>("/api/projects"),
-      apiRequest<DashboardUsersResponse>("/api/dashboard"),
-    ])
-      .then(([projectRecords, dashboard]) => {
+    apiRequest<ProjectRecord[]>("/api/projects")
+      .then((projectRecords) => {
         setProjects(projectRecords.map(toProjectView));
-        setUsers(dashboard.data.users);
       })
       .catch((cause: unknown) => {
         setError(cause instanceof Error ? cause.message : "Failed to load projects");
@@ -120,22 +108,22 @@ export default function ProjectsPage() {
 
   async function saveProject(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!editingProject) {
+      router.push("/workspace?newProject=1");
+      return;
+    }
     const form = new FormData(event.currentTarget);
     const payload = {
       name: String(form.get("name") ?? ""),
       description: String(form.get("description") ?? ""),
-      userId: String(form.get("userId") ?? ""),
     };
 
     try {
-      await apiRequest(
-        editingProject ? `/api/projects/${editingProject.id}` : "/api/projects",
-        {
-          method: editingProject ? "PATCH" : "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        },
-      );
+      await apiRequest(`/api/projects/${editingProject.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
       setEditorOpen(false);
       await loadData();
     } catch (cause) {
@@ -165,9 +153,11 @@ export default function ProjectsPage() {
         title="Projects"
         description="Create and organise all of your engineering projects."
         actions={
-          <Button variant="primary" size="sm" onClick={() => openEditor()} data-testid="projects-new">
-            <Plus className="h-3 w-3" />
-            New project
+          <Button asChild variant="primary" size="sm" data-testid="projects-new">
+            <Link href="/workspace?newProject=1">
+              <Plus className="h-3 w-3" />
+              New project
+            </Link>
           </Button>
         }
       />
@@ -257,7 +247,12 @@ export default function ProjectsPage() {
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <p className="truncate text-[13px] font-medium text-text-primary">{p.name}</p>
+                    <Link
+                      href={`/projects/${p.id}`}
+                      className="block truncate text-[13px] font-medium text-text-primary hover:text-accent hover:underline"
+                    >
+                      {p.name}
+                    </Link>
                     <p className="mt-0.5 line-clamp-2 text-[12px] leading-relaxed text-text-muted">
                       {p.description}
                     </p>
@@ -285,6 +280,11 @@ export default function ProjectsPage() {
                   <AvatarGroup names={p.members} max={3} size="sm" />
                   <div className="flex items-center gap-2">
                     <span className="text-[11px] text-text-muted">Due {p.due}</span>
+                    <Button asChild variant="ghost" size="xs" aria-label={`Open ${p.name}`}>
+                      <Link href={`/projects/${p.id}`}>
+                        <ArrowRight className="h-3 w-3" />
+                      </Link>
+                    </Button>
                     <Button variant="ghost" size="xs" onClick={() => openEditor(p)} aria-label={`Edit ${p.name}`}>
                       <Pencil className="h-3 w-3" />
                     </Button>
@@ -314,7 +314,12 @@ export default function ProjectsPage() {
                 {filtered.map((p) => (
                   <TR key={p.id} data-testid={`project-row-${p.slug}`}>
                     <TD>
-                      <span className="block truncate text-text-primary">{p.name}</span>
+                      <Link
+                        href={`/projects/${p.id}`}
+                        className="block truncate font-medium text-text-primary hover:text-accent hover:underline"
+                      >
+                        {p.name}
+                      </Link>
                       <span className="block truncate text-[11px] text-text-muted">
                         {p.stack.join(" · ")}
                       </span>
@@ -349,17 +354,12 @@ export default function ProjectsPage() {
       <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{editingProject ? "Edit project" : "New project"}</DialogTitle>
-            <DialogDescription>Save project details to your workspace.</DialogDescription>
+            <DialogTitle>Edit project</DialogTitle>
+            <DialogDescription>Update this project in your workspace.</DialogDescription>
           </DialogHeader>
           <form onSubmit={saveProject}>
             <div className="space-y-3 p-4">
               {editorError && <p role="alert" className="text-[12px] text-danger">{editorError}</p>}
-              {users.length === 0 && (
-                <p role="alert" className="text-[12px] text-danger">
-                  Add a workspace user before creating or assigning projects.
-                </p>
-              )}
               <div>
                 <Label htmlFor="project-name">Name</Label>
                 <Input id="project-name" name="name" required defaultValue={editingProject?.name ?? ""} />
@@ -368,22 +368,10 @@ export default function ProjectsPage() {
                 <Label htmlFor="project-description">Description</Label>
                 <Textarea id="project-description" name="description" defaultValue={editingProject?.description ?? ""} />
               </div>
-              <div>
-                <Label htmlFor="project-owner">Owner</Label>
-                <select
-                  id="project-owner"
-                  name="userId"
-                  required
-                  defaultValue={editingProject?.userId ?? users[0]?.id ?? ""}
-                  className="h-8 w-full rounded-md border border-border bg-surface px-2.5 text-[13px] text-text-primary"
-                >
-                  {users.map((user) => <option key={user.id} value={user.id}>{user.name}</option>)}
-                </select>
-              </div>
             </div>
             <DialogFooter>
               <Button type="button" variant="secondary" size="sm" onClick={() => setEditorOpen(false)}>Cancel</Button>
-              <Button type="submit" variant="primary" size="sm">Save project</Button>
+              <Button type="submit" variant="primary" size="sm">Save changes</Button>
             </DialogFooter>
           </form>
         </DialogContent>

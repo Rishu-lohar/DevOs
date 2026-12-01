@@ -48,8 +48,8 @@ export async function POST(request: Request) {
   if (referenceError) {
     return NextResponse.json({ error: referenceError }, { status: 400 });
   }
-  if (mode === "manager" && !projectId) {
-    return NextResponse.json({ error: "Manager plans require an existing team project" }, { status: 400 });
+  if (mode === "manager" && newProject && assigneeIds.some(Boolean)) {
+    return NextResponse.json({ error: "New team projects cannot assign tasks until invited members accept" }, { status: 400 });
   }
   if (mode === "individual" && assigneeIds.some(Boolean)) {
     return NextResponse.json(
@@ -72,7 +72,7 @@ export async function POST(request: Request) {
 
     let githubRepository: string | null = null;
     let githubAssignees = new Map<string, string>();
-    if (mode === "manager") {
+    if (mode === "manager" && projectId) {
       if (!projectId || assigneeIds.some((id) => !id)) {
         return NextResponse.json(
           { error: "Team plans require every task to be assigned to a project Member" },
@@ -242,7 +242,7 @@ export async function POST(request: Request) {
             estimate: task.estimate,
             dueDate: toDueDate(task.dueDate),
             completed: false,
-            githubIssueRequired: mode === "manager",
+            githubIssueRequired: mode === "manager" && Boolean(githubRepository),
             githubRepositoryFullName: mode === "manager" ? githubRepository : null,
             projectId: targetProjectId,
             userId: currentUser.id,
@@ -288,6 +288,18 @@ export async function POST(request: Request) {
           assigneeId: mode === "manager" ? assigneeIds[index] : null,
         })),
       };
+      const previousPlan = await transaction.aIExecution.findFirst({
+        where: {
+          projectId: targetProjectId,
+          type: "workspace-plan",
+          status: "COMPLETED",
+        },
+        orderBy: { createdAt: "desc" },
+        select: { metadata: true },
+      });
+      const previousMetadata = previousPlan?.metadata && typeof previousPlan.metadata === "object"
+        ? previousPlan.metadata as Record<string, unknown>
+        : {};
       await transaction.aIExecution.create({
         data: {
           userId: currentUser.id,
@@ -300,6 +312,16 @@ export async function POST(request: Request) {
             source: plan.source,
             fallbackReason: plan.fallbackReason,
             mode,
+            projectType: newProject
+              ? mode === "manager" ? "team" : "individual"
+              : previousMetadata.projectType ?? (
+                  previousMetadata.mode === "manager" ? "team"
+                    : previousMetadata.mode === "individual" ? "individual"
+                      : mode === "manager" ? "team" : "individual"
+                ),
+            projectDescription: newProject?.description ?? previousMetadata.projectDescription ?? null,
+            projectRequirements: newProject?.requirements ?? requirements,
+            technologyStack: newProject?.technologyStack ?? previousMetadata.technologyStack ?? [],
             taskCount: taskIds.length,
             milestoneCount: milestoneIds.length,
           },
@@ -388,7 +410,7 @@ export async function POST(request: Request) {
           try {
             await sendBrevoEmail({
               to: email,
-              subject: `New DevHub tasks for ${plan.title}`,
+              subject: `New DevOS tasks for ${plan.title}`,
               htmlContent: `<p>Hi ${escapeHtml(assignment.name)}, you have been assigned ${assignment.titles.length} task${assignment.titles.length === 1 ? "" : "s"} in ${escapeHtml(plan.title)}.</p><ul>${assignment.titles.map((title) => `<li>${escapeHtml(title)}</li>`).join("")}</ul>`,
               textContent: `You have been assigned ${assignment.titles.length} task(s) in ${plan.title}: ${assignment.titles.join(", ")}`,
             });

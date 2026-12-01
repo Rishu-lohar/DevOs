@@ -10,7 +10,6 @@ export const navGroups = [
     label: "Workspace",
     items: [
       { label: "Projects", href: "/projects", icon: "FolderKanban" },
-      { label: "Tasks", href: "/tasks", icon: "CircleCheck" },
       { label: "GitHub", href: "/github", icon: "GitBranch" },
     ],
   },
@@ -18,8 +17,7 @@ export const navGroups = [
     label: "Intelligence",
     items: [
       { label: "Delivery Forecast", href: "/intelligence/forecast", icon: "LineChart" },
-      { label: "Task Prioritization", href: "/intelligence/prioritization", icon: "ListOrdered" },
-      { label: "Project Readiness", href: "/intelligence/readiness", icon: "ShieldCheck" },
+      { label: "Repo Deployment Audit", href: "/intelligence/audit", icon: "ShieldCheck" },
     ],
   },
   {
@@ -45,9 +43,9 @@ export function getPostAuthDestination(requestedDestination?: string | null) {
   if (!requestedDestination) return "/dashboard";
 
   try {
-    const destination = new URL(requestedDestination, "https://devhub.invalid");
+    const destination = new URL(requestedDestination, "https://devos.invalid");
     if (
-      destination.origin === "https://devhub.invalid" &&
+      destination.origin === "https://devos.invalid" &&
       ["/dashboard", "/github", "/reset-password"].includes(destination.pathname) &&
       destination.search.length === 0 &&
       destination.hash.length === 0
@@ -56,7 +54,7 @@ export function getPostAuthDestination(requestedDestination?: string | null) {
     }
     const tokens = destination.searchParams.getAll("token");
     if (
-      destination.origin === "https://devhub.invalid" &&
+      destination.origin === "https://devos.invalid" &&
       destination.pathname === "/workspace/invitations/accept" &&
       tokens.length === 1 &&
       /^[A-Za-z0-9_-]{43}$/.test(tokens[0]!) &&

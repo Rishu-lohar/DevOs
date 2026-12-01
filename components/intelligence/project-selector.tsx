@@ -14,12 +14,12 @@ export function isDemoProjectId(id: string) {
   return id === DEMO_PROJECT_ID;
 }
 
-export function useProjectSelector(projects: ProjectOption[]) {
+export function useProjectSelector(projects: ProjectOption[], options: { includeDemo?: boolean } = {}) {
   const searchParams = useSearchParams();
   const router = useRouter();
   const urlProject = searchParams.get("project");
 
-  const selectedId = urlProject ?? projects[0]?.id ?? DEMO_PROJECT_ID;
+  const selectedId = urlProject ?? projects[0]?.id ?? (options.includeDemo === false ? "" : DEMO_PROJECT_ID);
 
   const select = React.useCallback(
     (id: string) => {
@@ -31,8 +31,8 @@ export function useProjectSelector(projects: ProjectOption[]) {
   );
 
   const allOptions: ProjectOption[] = React.useMemo(() => {
-    return [...projects, { id: DEMO_PROJECT_ID, name: DEMO_PROJECT_NAME }];
-  }, [projects]);
+    return options.includeDemo === false ? projects : [...projects, { id: DEMO_PROJECT_ID, name: DEMO_PROJECT_NAME }];
+  }, [projects, options.includeDemo]);
 
   return { selectedId, select, projects: allOptions, isDemo: selectedId === DEMO_PROJECT_ID };
 }
@@ -66,9 +66,7 @@ export function ProjectSelector({
           </option>
         ))}
       </select>
-      {selectedId === DEMO_PROJECT_ID && (
-        <Badge variant="warning">Demo</Badge>
-      )}
+      {selectedId === DEMO_PROJECT_ID && <Badge variant="warning">Demo</Badge>}
     </div>
   );
 }

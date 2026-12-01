@@ -1,5 +1,5 @@
 /**
- * Reproducible Backtest & Evaluation Script for DevHub Intelligence Engine
+ * Reproducible Backtest & Evaluation Script for DevOS Intelligence Engine
  *
  * Evaluates:
  * 1. Delivery Forecast: Naive Sum vs Fixed-Uncertainty MC vs Proposed (Empirical-Bayes + Conformal)
@@ -10,7 +10,7 @@
  * Data:
  * - SYNTHETIC projects generated with known hidden ground-truth developer biases & durations.
  * - Strict Train / Calibration / Test split (no leakage).
- * - REAL DevHub history: checked / reported as insufficient if no timing history exists.
+ * - REAL DevOS history: checked / reported as insufficient if no timing history exists.
  * - Readiness: advisory heuristic only; no accuracy claims.
  */
 
@@ -284,12 +284,12 @@ function main() {
     metrics["Proposed (EB + Conformal)"]!.brierSum += (propProb - actualOnTime) ** 2;
   }
 
-  console.log("\n=== DEVHUB INTELLIGENCE ENGINE — REPRODUCIBLE BACKTEST ===");
+  console.log("\n=== DEVOS INTELLIGENCE ENGINE — REPRODUCIBLE BACKTEST ===");
   console.log(
     `Dataset: SYNTHETIC (Train=${TRAIN_N}, Calibration=${CAL_N}, Test=${TEST_N}, MC Runs=${MC_RUNS})`,
   );
   console.log(
-    `Real DevHub History: REAL history insufficient (0 completed tasks with startedAt/completedAt timing).`,
+    `Real DevOS History: REAL history insufficient (0 completed tasks with startedAt/completedAt timing).`,
   );
   console.log(
     `Conformal P80 offset learned on calibration set: ${conformalOffsetHours >= 0 ? "+" : ""}${conformalOffsetHours.toFixed(2)}h\n`,

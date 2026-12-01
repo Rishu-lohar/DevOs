@@ -2,6 +2,7 @@ import json
 import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import main
 
@@ -38,6 +39,64 @@ class ProjectPlanValidationTests(unittest.TestCase):
             "recommendations": ["Review estimates before approval."],
             "risks": [],
         }
+
+    def test_service_auth_requires_a_matching_token(self):
+        self.assertIsNone(main.service_auth_status("secret", "Bearer secret", False))
+        self.assertEqual(main.service_auth_status("secret", "Bearer wrong", False), 401)
+        self.assertEqual(main.service_auth_status("secret", None, False), 401)
+
+    def test_service_fails_closed_without_token_unless_development_is_explicit(self):
+        self.assertEqual(main.service_auth_status(None, None, False), 503)
+        self.assertIsNone(main.service_auth_status(None, None, True))
+
+    def test_ollama_readiness_requires_the_configured_plan_model(self):
+        original_client = main.Client
+        captured = {}
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            def list(self):
+                return SimpleNamespace(models=[SimpleNamespace(model=main.PLAN_MODEL)])
+
+        main.Client = FakeClient
+        try:
+            with patch.dict(os.environ, {"DEVOS_OLLAMA_BASE_URL": "http://ollama.test"}):
+                self.assertTrue(main.ollama_model_available())
+                self.assertEqual(
+                    main.ollama_readiness(),
+                    {"status": "ready", "model": main.PLAN_MODEL},
+                )
+        finally:
+            main.Client = original_client
+
+        self.assertEqual(captured["host"], "http://ollama.test")
+        self.assertEqual(captured["timeout"], main.OLLAMA_HEALTH_TIMEOUT_SECONDS)
+
+    def test_ollama_readiness_is_false_when_model_is_missing(self):
+        original_client = main.Client
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def list(self):
+                return SimpleNamespace(models=[SimpleNamespace(model="other-model")])
+
+        main.Client = FakeClient
+        try:
+            with patch.dict(os.environ, {"DEVOS_OLLAMA_BASE_URL": ""}):
+                self.assertFalse(main.ollama_model_available())
+                response = main.ollama_readiness()
+        finally:
+            main.Client = original_client
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            json.loads(response.body),
+            {"status": "unavailable", "reason": "configured-model-unavailable"},
+        )
 
     def test_valid_plan_is_structured_as_ollama_output(self):
         plan = main.parse_project_plan(json.dumps(self.valid_plan))
@@ -101,7 +160,7 @@ class ProjectPlanValidationTests(unittest.TestCase):
         valid_plan_json = json.dumps(self.valid_plan)
 
         class FakeClient:
-            def __init__(self, timeout):
+            def __init__(self, timeout, host=None):
                 captured["timeout"] = timeout
 
             def chat(self, **kwargs):
@@ -136,7 +195,7 @@ class ProjectPlanValidationTests(unittest.TestCase):
         attempts = 0
 
         class TimeoutClient:
-            def __init__(self, timeout):
+            def __init__(self, timeout, host=None):
                 pass
 
             def chat(self, **kwargs):
@@ -166,7 +225,7 @@ class ProjectPlanValidationTests(unittest.TestCase):
         attempts = []
 
         class RetryClient:
-            def __init__(self, timeout):
+            def __init__(self, timeout, host=None):
                 pass
 
             def chat(self, **kwargs):
@@ -196,7 +255,7 @@ class ProjectPlanValidationTests(unittest.TestCase):
         attempts = 0
 
         class InvalidResponseClient:
-            def __init__(self, timeout):
+            def __init__(self, timeout, host=None):
                 pass
 
             def chat(self, **kwargs):
@@ -240,7 +299,7 @@ class ProjectPlanValidationTests(unittest.TestCase):
         try:
             response = main.chat_with_agent(
                 main.ChatRequest(
-                    message="List my available DevHub projects.",
+                    message="List my available DevOS projects.",
                     tools=[
                         {
                             "type": "function",
@@ -301,7 +360,7 @@ class ProjectPlanValidationTests(unittest.TestCase):
         try:
             response = main.chat_with_agent(
                 main.ChatRequest(
-                    message="List my DevHub projects.",
+                    message="List my DevOS projects.",
                     tools=[{"type": "function", "function": {"name": "database_list_accessible_projects"}}],
                 )
             )
@@ -311,8 +370,8 @@ class ProjectPlanValidationTests(unittest.TestCase):
         self.assertEqual(response["toolCalls"], [])
 
 @unittest.skipUnless(
-    os.environ.get("DEVHUB_OLLAMA_INTEGRATION") == "1",
-    "Set DEVHUB_OLLAMA_INTEGRATION=1 to run live Qwen3 inference.",
+    (os.environ.get("DEVOS_OLLAMA_INTEGRATION") or os.environ.get("DEVHUB_OLLAMA_INTEGRATION")) == "1",
+    "Set DEVOS_OLLAMA_INTEGRATION=1 to run live Qwen3 inference.",
 )
 class OllamaProjectPlanIntegrationTests(unittest.TestCase):
     def test_individual_and_manager_plans_use_live_qwen3(self):
@@ -339,8 +398,8 @@ class OllamaProjectPlanIntegrationTests(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    os.environ.get("DEVHUB_OLLAMA_INTEGRATION") == "1",
-    "Set DEVHUB_OLLAMA_INTEGRATION=1 to run live Qwen3 inference.",
+    (os.environ.get("DEVOS_OLLAMA_INTEGRATION") or os.environ.get("DEVHUB_OLLAMA_INTEGRATION")) == "1",
+    "Set DEVOS_OLLAMA_INTEGRATION=1 to run live Qwen3 inference.",
 )
 class OllamaMentorToolSelectionIntegrationTests(unittest.TestCase):
     def test_qwen3_returns_json_for_live_repository_recommendations(self):
@@ -393,7 +452,7 @@ class OllamaMentorToolSelectionIntegrationTests(unittest.TestCase):
         response = main.chat_with_agent(
             main.ChatRequest(
                 message=(
-                    "What projects can I access in DevHub? Use the project listing tool "
+                    "What projects can I access in DevOS? Use the project listing tool "
                     "to retrieve the current answer."
                 ),
                 tools=[
@@ -430,7 +489,7 @@ class OllamaMentorToolSelectionIntegrationTests(unittest.TestCase):
             ),
             context=json.dumps(
                 {
-                    "projects": [{"id": project_id, "name": "DevHub"}],
+                    "projects": [{"id": project_id, "name": "DevOS"}],
                     "truncated": False,
                 }
             ),

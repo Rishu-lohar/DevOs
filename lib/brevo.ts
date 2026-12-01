@@ -69,19 +69,21 @@ export async function sendBrevoEmail(message: BrevoMessage) {
 
 export function getAppBaseUrl(requestUrl: string) {
   const configuredUrl =
-    process.env.DEVHUB_APP_URL ?? process.env.NEXT_PUBLIC_APP_URL;
+    process.env.DEVOS_APP_URL ||
+    process.env.DEVHUB_APP_URL ||
+    process.env.NEXT_PUBLIC_APP_URL;
   const url = new URL(configuredUrl || requestUrl);
   if (
     !configuredUrl &&
     !["localhost", "127.0.0.1"].includes(url.hostname)
   ) {
-    throw new Error("DEVHUB_APP_URL is required for secure invitation links.");
+    throw new Error("DEVOS_APP_URL is required for secure invitation links.");
   }
   if (
     url.protocol !== "https:" &&
     !(url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname))
   ) {
-    throw new Error("The DevHub application URL must use HTTPS.");
+    throw new Error("The DevOS application URL must use HTTPS.");
   }
   return url.origin;
 }

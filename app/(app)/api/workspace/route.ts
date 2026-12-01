@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getAuthenticatedPrismaUser } from "@/lib/auth";
+import { getAuthenticatedPrismaUserSafe } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { getProjectAccess } from "@/lib/project-access";
 import { workspacePlanSchema } from "@/lib/workspace-validation";
@@ -12,7 +12,11 @@ type WorkspaceProject = {
 };
 
 export async function GET(request: Request) {
-  const currentUser = await getAuthenticatedPrismaUser();
+  const auth = await getAuthenticatedPrismaUserSafe();
+  if (auth.unavailable) {
+    return NextResponse.json({ error: "Authentication service temporarily unavailable. Please retry." }, { status: 503 });
+  }
+  const currentUser = auth.user;
   if (!currentUser) {
     return NextResponse.json({ error: "Authentication required" }, { status: 401 });
   }
@@ -52,6 +56,7 @@ export async function GET(request: Request) {
       return NextResponse.json({
         projects,
         project: null,
+        projectContext: null,
         members: [],
         tasks: [],
         milestones: [],
@@ -147,7 +152,7 @@ export async function GET(request: Request) {
           type: "workspace-plan",
           status: "COMPLETED",
         },
-        select: { response: true, createdAt: true },
+        select: { response: true, metadata: true, createdAt: true },
         orderBy: { createdAt: "desc" },
       }),
     ]);
@@ -235,6 +240,21 @@ export async function GET(request: Request) {
     let aiRecommendations: string[] = [];
     let aiRisks: string[] = [];
     let recommendationSource: "ollama" | "fallback" | null = null;
+    const savedMetadata = latestPlan?.metadata && typeof latestPlan.metadata === "object" && !Array.isArray(latestPlan.metadata)
+      ? latestPlan.metadata as Record<string, unknown>
+      : {};
+    const projectContext = {
+      description: project.description,
+      projectType: savedMetadata.projectType === "team" || savedMetadata.mode === "manager"
+        ? "team"
+        : savedMetadata.projectType === "individual" || savedMetadata.mode === "individual"
+          ? "individual"
+          : null,
+      requirements: typeof savedMetadata.projectRequirements === "string" ? savedMetadata.projectRequirements : null,
+      technologyStack: Array.isArray(savedMetadata.technologyStack)
+        ? savedMetadata.technologyStack.filter((item): item is string => typeof item === "string")
+        : [],
+    };
     if (latestPlan?.response) {
       try {
         const savedPlan: unknown = JSON.parse(latestPlan.response);
@@ -254,6 +274,7 @@ export async function GET(request: Request) {
     return NextResponse.json({
       projects,
       project: { ...project, role: access.role },
+      projectContext,
       members,
       tasks,
       milestones,

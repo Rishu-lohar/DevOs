@@ -8,7 +8,7 @@
 import "server-only";
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getAuthenticatedPrismaUser } from "@/lib/auth";
+import { getAuthenticatedPrismaUserSafe } from "@/lib/auth";
 import { getProjectAccess } from "@/lib/project-access";
 import { fetchIntelligenceInput } from "@/lib/intelligence/data";
 import { computeForecast } from "@/lib/intelligence/forecast";
@@ -27,7 +27,11 @@ const querySchema = z.object({
 });
 
 export async function GET(request: Request, { params }: RouteContext) {
-  const currentUser = await getAuthenticatedPrismaUser();
+  const auth = await getAuthenticatedPrismaUserSafe();
+  if (auth.unavailable) {
+    return NextResponse.json({ error: "Authentication service temporarily unavailable. Please retry." }, { status: 503 });
+  }
+  const currentUser = auth.user;
   if (!currentUser) {
     return NextResponse.json({ error: "Authentication required" }, { status: 401 });
   }

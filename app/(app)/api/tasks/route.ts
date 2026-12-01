@@ -1,11 +1,15 @@
 import { NextResponse } from "next/server";
-import { getAuthenticatedPrismaUser } from "@/lib/auth";
+import { getAuthenticatedPrismaUserSafe } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { createTaskSchema, taskRelations } from "@/lib/task-validation";
-import { canEditProject, getProjectAccess } from "@/lib/project-access";
+import { canEditProject, getProjectAccess, isProjectMember } from "@/lib/project-access";
 
 export async function GET() {
-  const currentUser = await getAuthenticatedPrismaUser();
+  const auth = await getAuthenticatedPrismaUserSafe();
+  if (auth.unavailable) {
+    return NextResponse.json({ error: "Authentication service temporarily unavailable. Please retry." }, { status: 503 });
+  }
+  const currentUser = auth.user;
   if (!currentUser) {
     return NextResponse.json({ error: "Authentication required" }, { status: 401 });
   }
@@ -30,7 +34,11 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
-  const currentUser = await getAuthenticatedPrismaUser();
+  const auth = await getAuthenticatedPrismaUserSafe();
+  if (auth.unavailable) {
+    return NextResponse.json({ error: "Authentication service temporarily unavailable. Please retry." }, { status: 503 });
+  }
+  const currentUser = auth.user;
   if (!currentUser) {
     return NextResponse.json({ error: "Authentication required" }, { status: 401 });
   }
@@ -49,6 +57,9 @@ export async function POST(request: Request) {
     if (!access) return NextResponse.json({ error: "Project not found" }, { status: 404 });
     if (!canEditProject(access.role)) {
       return NextResponse.json({ error: "Member role or higher is required to create tasks" }, { status: 403 });
+    }
+    if (result.data.assigneeId && !await isProjectMember(result.data.projectId, result.data.assigneeId)) {
+      return NextResponse.json({ error: "Assignee must be an accepted project member" }, { status: 400 });
     }
 
     const status = result.data.status ?? "TODO";
